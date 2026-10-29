@@ -183,15 +183,21 @@ the only thread tying `RobotData` back to a spawned entity. `RobotData`'s
 entity. Studio never needs this: three.js hands the extension to the
 `Object3D` it belongs to.
 
-**What Bevy does not give.** Studio's `rotational-joint-gizmo.tsx` is a drei
-`PivotControls`, which brings the ring, hover and annotation states, the drag
-projection and `rotationLimits` with it. Bevy has immediate-mode `Gizmos` for
-the drawing — an arc over the range, stops at each end, a spoke at the current
-value, all a few lines — and nothing for the interaction. The drag here is
-pointer-x times a constant, which is enough to show the clamp but is not a
-control: a real one projects the pointer ray onto the joint's plane, needs a
-pickable handle rather than a gizmo line, and has to carry hover and selection
-states of its own. That gap is the honest cost estimate for this piece.
+**What Bevy does not give, and what it therefore costs.** Studio's
+`rotational-joint-gizmo.tsx` is a drei `PivotControls`, and it arrives with the
+ring, the hover and annotation states, the drag projection and `rotationLimits`
+already in it. Bevy offers immediate-mode `Gizmos` for drawing lines and
+nothing at all for the interaction, so each of those is written here.
+
+**A control is meshes, not gizmo lines.** Immediate-mode gizmos cannot be
+picked and cannot be shaded, so the ring and the bar are real meshes with their
+own WGSL — which is also what lets the swept range, the current value and the
+hover state be shader uniforms rather than redrawn geometry. The drag is a ray
+cast onto the joint's plane (`angle_under_pointer`), not a screen-space
+approximation, so it tracks the pointer at any camera angle.
+
+That is the honest shape of the cost: the drawing is cheap and the control is
+not, and the part Bevy supplies is the cheap half.
 
 ## 5. Bevy 0.19 details this cost time on
 
@@ -343,11 +349,17 @@ it to the host and require it in the docs.
 
 ### GLB extension reading belongs in the core, not the face crate
 
-`meta::glb_json_chunk` lives in `vizij-render` because that is where it was
-needed first, but nothing about it is face-specific: **Bevy's glTF loader
+`meta::glb_json_chunk` lives beside the face renderer because that is where it
+was needed first, but nothing about it is face-specific: **Bevy's glTF loader
 parses the extensions it knows and drops the rest**, so every Semio asset read
 in Rust needs its own pass over the JSON chunk. The scene crate reuses it
 verbatim for `RobotData`.
+
+**That reuse is no longer available.** The renderer now lives at
+`crates/vizij/src/view/`, and `glb_json_chunk` is private to `view::meta`
+there. The one piece this spike demonstrated was shared is, as things stand,
+reachable only by copying it — which is the duplication a shared crate exists
+to prevent, arriving on schedule.
 
 What belongs in the core is that parse, the extension schema types, and the
 uuid → node index → `GltfNode{index}` resolution that ties an extension record
@@ -389,6 +401,27 @@ where three's `TorusGeometry` takes radius/tube. Every one of these produces a
 render that is wrong and does not error. A core should carry each convention in
 a type that holds a basis — the scene's `JointPlane` is the small version —
 rather than leaving each call site to rediscover it.
+
+### A shared crate pins every consumer to one Bevy version
+
+Bevy's derives produce concrete types, so a `Component` from 0.19 and a
+`Component` from 0.20 are unrelated types that cannot meet. A crate shared
+between Vizij and the scene therefore fixes the Bevy version of both, and
+upgrading stops being a thing either can do alone.
+
+That is a real and permanent cost of sharing, and it is also the mechanism:
+the same coupling that makes an upgrade a coordinated operation is what stops
+the two renderers drifting apart between upgrades. It is worth naming so that
+the first upgrade is planned rather than discovered.
+
+Today the question does not bite — Vizij and this spike are both on 0.19,
+with 0.20 published and no upgrade in flight — so the shared crate takes 0.19
+for the same reason Vizij has it.
+
+**Anything in the shared crate that needs no Bevy type should not import
+one.** `view/tone.rs` is the existing proof: 210 lines of colour science with
+no imports at all, which can be shared without joining the version lockstep
+above. A piece that stays free of Bevy stays free of Bevy's release schedule.
 
 ### What gates the extraction: none of this is measured on wasm
 

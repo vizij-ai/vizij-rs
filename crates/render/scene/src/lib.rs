@@ -324,7 +324,7 @@ pub fn mount_joint(
         active: None,
     })
     .insert_resource(AskedFor(joint_value))
-    .add_systems(Startup, (spawn_label, gizmos_on_top))
+    .add_systems(Startup, spawn_label)
     .add_systems(
         Update,
         // Before the camera reads the same button, so a press that grabs the
@@ -738,14 +738,6 @@ type LabelQuery<'w, 's> = Query<
     ),
     With<JointLabel>,
 >;
-
-/// Draws the gizmo in front of the robot rather than inside it.
-///
-/// A control buried in the geometry it controls cannot be grabbed, and the
-/// neck is exactly the kind of thing a joint ring sits inside.
-fn gizmos_on_top(mut store: ResMut<GizmoConfigStore>) {
-    store.config_mut::<DefaultGizmoConfigGroup>().0.depth_bias = -1.0;
-}
 
 fn spawn_label(mut commands: Commands) {
     commands
