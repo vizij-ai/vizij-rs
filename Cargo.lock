@@ -763,6 +763,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "arora-visuals"
+version = "0.1.0"
+source = "git+https://github.com/semio-ai/arora-visuals?rev=97ea70e0e90b5ec03d3c825aff815710aa8defcc#97ea70e0e90b5ec03d3c825aff815710aa8defcc"
+dependencies = [
+ "anyhow",
+ "bevy",
+ "bevy_asset",
+ "bevy_ecs",
+ "bevy_image",
+ "bevy_math",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "arora-web"
 version = "15.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3293,6 +3309,8 @@ version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
+ "serde",
+ "termcolor",
  "unicode-width",
 ]
 
@@ -11373,7 +11391,7 @@ dependencies = [
  "arora-module",
  "arora-msgs-ros2",
  "arora-types",
- "arora-visuals",
+ "arora-visuals 0.1.0 (git+https://github.com/semio-ai/arora-visuals?rev=0f24f4f)",
  "arora-web",
  "async-trait",
  "bevy",
@@ -11551,6 +11569,17 @@ dependencies = [
  "serde_json",
  "vizij-arora-host",
  "vizij-glb-migrate",
+]
+
+[[package]]
+name = "vizij-face-layer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arora-visuals 0.1.0 (git+https://github.com/semio-ai/arora-visuals?rev=97ea70e0e90b5ec03d3c825aff815710aa8defcc)",
+ "bevy",
+ "log",
+ "serde_json",
 ]
 
 [[package]]
@@ -12474,12 +12503,14 @@ dependencies = [
  "hashbrown 0.17.1",
  "js-sys",
  "log",
+ "naga",
  "portable-atomic",
  "profiling",
  "raw-window-handle",
  "smallvec",
  "static_assertions",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
  "wgpu-core",
  "wgpu-hal",
