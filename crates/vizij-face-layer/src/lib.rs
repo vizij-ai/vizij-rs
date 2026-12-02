@@ -22,11 +22,14 @@ use bevy::ecs::message::MessageCursor;
 use bevy::gltf::GltfAssetLabel;
 use bevy::mesh::morph::MorphWeights;
 use bevy::prelude::*;
+use bevy::window::{PrimaryWindow, WindowRef};
 
 mod features;
 mod meta;
+pub mod view;
 use features::{apply_value, set_ambient, style_material};
 use meta::{read_metadata, InitialTransform};
+pub use view::FaceViewPlugin;
 
 pub use arora_visuals::value::Decoded as FaceValue;
 
@@ -85,6 +88,13 @@ pub enum FaceCommand {
         face: String,
         target: Option<Handle<Image>>,
     },
+    /// Draw through this face's camera into a host-owned window.
+    ///
+    /// On the web, the window's `canvas` selector chooses a page canvas.
+    /// Add [`FaceViewPlugin`] for shared picking, selection outlines and
+    /// controls. [`SetTarget`](Self::SetTarget) selects an image again, or
+    /// deactivates either route when its target is `None`.
+    SetViewTarget { face: String, target: WindowRef },
     /// Set this face's framing and appearance.
     SetConfig { face: String, config: FaceConfig },
 }
@@ -214,6 +224,10 @@ struct FaceState {
     eulers: EulerWrites,
     materials: Vec<Entity>,
     config_changed: bool,
+    framed_aspect: f32,
+    view_target: bool,
+    view_used: bool,
+    held_pending: HashMap<String, FaceValue>,
     layer: usize,
     initial: HashMap<String, InitialTransform>,
     animatable_names: HashMap<String, String>,
@@ -238,6 +252,10 @@ fn take_commands(world: &mut World, mut cursor: Local<MessageCursor<FaceCommand>
             FaceCommand::Load { face, glb } => load_face(world, face, glb),
             FaceCommand::Unload { face } => {
                 if let Some(root) = world.resource_mut::<Faces>().0.remove(&face) {
+                    if world.get::<FaceState>(root).unwrap().view_used {
+                        let instance_id = world.get::<EntityInstance>(root).unwrap().id.clone();
+                        view::forget_face(world, &instance_id);
+                    }
                     despawn_face(world, root, Some("unloaded before its scene was indexed"));
                 }
             }
@@ -258,24 +276,14 @@ fn take_commands(world: &mut World, mut cursor: Local<MessageCursor<FaceCommand>
                 }
             }
             FaceCommand::SetTarget { face, target } => {
-                if let Some(root) = world.resource::<Faces>().0.get(&face).copied() {
-                    let camera = world.get::<EntityInstance>(root).unwrap().camera;
-                    let indexed = world.get::<EntityInstance>(root).unwrap().bindings.indexed;
-                    let mut camera_entity = world.entity_mut(camera);
-                    camera_entity.get_mut::<Camera>().unwrap().is_active =
-                        target.is_some() && indexed;
-                    match target {
-                        Some(target) => {
-                            camera_entity.insert(RenderTarget::Image(target.into()));
-                        }
-                        None => {
-                            camera_entity.insert(RenderTarget::None { size: UVec2::ONE });
-                        }
-                    }
-                    world.get_mut::<FaceState>(root).unwrap().config_changed = true;
-                } else {
-                    log::warn!("face {face}: target names no loaded face");
-                }
+                let target = match target {
+                    Some(target) => RenderTarget::Image(target.into()),
+                    None => RenderTarget::None { size: UVec2::ONE },
+                };
+                set_target(world, &face, target, false);
+            }
+            FaceCommand::SetViewTarget { face, target } => {
+                set_target(world, &face, RenderTarget::Window(target), true);
             }
             FaceCommand::SetConfig { face, config } => {
                 if let Some(root) = world.resource::<Faces>().0.get(&face).copied() {
@@ -294,6 +302,58 @@ fn take_commands(world: &mut World, mut cursor: Local<MessageCursor<FaceCommand>
             }
         }
     }
+}
+
+fn set_target(world: &mut World, face: &str, target: RenderTarget, view_target: bool) {
+    let Some(root) = world.resource::<Faces>().0.get(face).copied() else {
+        log::warn!("face {face}: target names no loaded face");
+        return;
+    };
+    let instance = world.get::<EntityInstance>(root).unwrap();
+    let camera = instance.camera;
+    let active = !matches!(target, RenderTarget::None { .. }) && instance.bindings.indexed;
+    let was_view = world.get::<FaceState>(root).unwrap().view_target;
+    if view_target || was_view {
+        let order = if view_target { 0 } else { -1 };
+        let mut instance = world.get_mut::<EntityInstance>(root).unwrap();
+        instance.draw_order = order;
+        instance.ready = false;
+        world.get_mut::<Camera>(camera).unwrap().order = order;
+        view::target_changed(world, camera);
+    }
+    let mut camera_entity = world.entity_mut(camera);
+    let mut placed = camera_entity.get_mut::<Camera>().unwrap();
+    placed.is_active = active;
+    camera_entity.insert(target);
+    let mut state = world.get_mut::<FaceState>(root).unwrap();
+    state.view_target = view_target;
+    state.view_used |= view_target;
+    state.config_changed = true;
+}
+
+/// Use the host window itself rather than a cached camera projection: a
+/// resize must be fitted before Bevy computes this frame's projection.
+fn target_aspect(world: &mut World, camera: Entity, view_target: bool) -> f32 {
+    match world.get::<RenderTarget>(camera).cloned() {
+        Some(RenderTarget::Image(target)) => world
+            .resource::<Assets<Image>>()
+            .get(&target.handle)
+            .map(|image| image.width() as f32 / image.height().max(1) as f32),
+        Some(RenderTarget::Window(target)) if view_target => {
+            let window = match target {
+                WindowRef::Entity(entity) => Some(entity),
+                WindowRef::Primary => world
+                    .query_filtered::<Entity, (With<Window>, With<PrimaryWindow>)>()
+                    .iter(world)
+                    .next(),
+            };
+            window
+                .and_then(|entity| world.get::<Window>(entity))
+                .map(|window| window.width().max(1.0) / window.height().max(1.0))
+        }
+        _ => None,
+    }
+    .unwrap_or(1.0)
 }
 
 fn load_face(world: &mut World, face: String, glb: Vec<u8>) {
@@ -387,6 +447,10 @@ fn load_face(world: &mut World, face: String, glb: Vec<u8>) {
                 eulers: EulerWrites::default(),
                 materials: Vec::new(),
                 config_changed: true,
+                framed_aspect: 1.0,
+                view_target: false,
+                view_used: false,
+                held_pending: HashMap::new(),
                 layer,
                 initial,
                 animatable_names,
@@ -429,8 +493,20 @@ fn advance_faces(world: &mut World) {
         .collect();
     for root in roots {
         let indexed = world.get::<EntityInstance>(root).unwrap().bindings.indexed;
+        let camera = world.get::<EntityInstance>(root).unwrap().camera;
+        if world.get::<FaceState>(root).unwrap().view_target {
+            let aspect = target_aspect(world, camera, true);
+            let mut state = world.get_mut::<FaceState>(root).unwrap();
+            if state.framed_aspect != aspect {
+                state.config_changed = true;
+            }
+        }
         let state = world.get::<FaceState>(root).unwrap();
-        if indexed && !state.config_changed && state.pending.is_empty() {
+        if indexed
+            && !state.config_changed
+            && state.pending.is_empty()
+            && state.held_pending.is_empty()
+        {
             continue;
         }
         let mut state = world.entity_mut(root).take::<FaceState>().unwrap();
@@ -456,6 +532,9 @@ fn advance_faces(world: &mut World) {
                         error,
                     });
                     world.resource_mut::<Faces>().0.remove(&face);
+                    if state.view_used {
+                        view::forget_face(world, &face);
+                    }
                     despawn_face(world, root, None);
                     continue;
                 }
@@ -467,11 +546,28 @@ fn advance_faces(world: &mut World) {
             }
         }
         if state.config_changed {
-            configure_face(world, root, &state);
+            configure_face(world, root, &mut state);
             state.config_changed = false;
         }
-        let writes = std::mem::take(&mut state.pending);
+        let mut writes: Vec<_> = state
+            .held_pending
+            .drain()
+            .map(|(target, value)| (target, None, value))
+            .collect();
+        writes.append(&mut state.pending);
         for (target, feature, value) in writes {
+            let held = view::resolve_value(
+                world,
+                root,
+                &state.eulers,
+                state.view_target,
+                &target,
+                value,
+            );
+            if held.retained {
+                state.held_pending.insert(target.clone(), value);
+            }
+            let Some(value) = held.value else { continue };
             apply_value(
                 world,
                 root,
@@ -718,26 +814,23 @@ fn index_face(world: &mut World, root: Entity, state: &mut FaceState) -> Result<
     let has_target = matches!(
         world.get::<RenderTarget>(camera),
         Some(RenderTarget::Image(_))
-    );
+    ) || (state.view_target
+        && matches!(
+            world.get::<RenderTarget>(camera),
+            Some(RenderTarget::Window(_))
+        ));
     world.get_mut::<Camera>(camera).unwrap().is_active = has_target;
     world.write_message(FaceEvent::Loaded { face, animatables });
     Ok(true)
 }
 
-fn configure_face(world: &mut World, root: Entity, state: &FaceState) {
+fn configure_face(world: &mut World, root: Entity, state: &mut FaceState) {
     let config = world.get::<FaceConfig>(root).unwrap().clone();
     let instance = world.get::<EntityInstance>(root).unwrap();
     let camera = instance.camera;
     let (_, _, width, height) = instance.meta.root_bounds.unwrap_or((0.0, 0.0, 5.0, 4.0));
-    let aspect = world
-        .get::<RenderTarget>(camera)
-        .and_then(|target| match target {
-            RenderTarget::Image(target) => world.resource::<Assets<Image>>().get(&target.handle),
-            _ => None,
-        })
-        .map_or(1.0, |image| {
-            image.width() as f32 / image.height().max(1) as f32
-        });
+    let aspect = target_aspect(world, camera, state.view_target);
+    state.framed_aspect = aspect;
     let size = match config.fit {
         Fit::Contain if aspect * height > width => Vec2::new(aspect * height, height),
         Fit::Contain => Vec2::new(width, width / aspect),

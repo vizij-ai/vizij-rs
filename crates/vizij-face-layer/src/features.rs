@@ -293,3 +293,34 @@ pub(super) fn set_ambient(world: &mut World, mesh: Entity, ambient: f32) {
     }
     compose_material(world, mesh);
 }
+
+/// The unlit material's authored value, before ambient composition, or the
+/// node's actual transform. Component holds must keep what the face shows,
+/// including changes made by another writer such as a transform control.
+pub(super) fn read_value(
+    world: &World,
+    eulers: &EulerWrites,
+    bound: &SceneBinding,
+) -> Option<FaceValue> {
+    let transform = || world.get::<Transform>(bound.entity);
+    let surface = || world.get::<Surface>(bound.entity);
+    Some(match &bound.feature {
+        FeatureKind::Translation => FaceValue::Triple(transform()?.translation.to_array()),
+        FeatureKind::Rotation => {
+            FaceValue::Triple(eulers.angles(bound.entity, transform()?.rotation))
+        }
+        FeatureKind::Scale => FaceValue::Triple(transform()?.scale.to_array()),
+        FeatureKind::Color => FaceValue::Triple(surface()?.base),
+        FeatureKind::Emissive => FaceValue::Triple(surface()?.emissive),
+        FeatureKind::Opacity => FaceValue::Scalar(surface()?.opacity),
+        FeatureKind::Metalness => FaceValue::Scalar(surface()?.metalness),
+        FeatureKind::EmissiveIntensity => FaceValue::Scalar(surface()?.intensity),
+        FeatureKind::Morph(_) => FaceValue::Scalar(
+            *world
+                .get::<MorphWeights>(bound.entity)?
+                .weights()
+                .get(bound.morph_index?)?,
+        ),
+        FeatureKind::Roughness | FeatureKind::Shininess | FeatureKind::Specular => return None,
+    })
+}
