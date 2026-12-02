@@ -27,9 +27,18 @@ app.world_mut().write_message(FaceCommand::SetValue {
 });
 ```
 
-Face content currently shares `first_layer`, which the host reserves for it.
-The single-face texture path is implemented; per-face content-layer isolation
-is a separate integration change. A camera is inactive
+Each face has its own camera, image target, config and content layer. The
+host chooses `first_layer` in `2..VIEW_LAYERS_FROM` and reserves that entire
+remaining content pool exclusively for faces. The current shared view-layer
+boundary is 31: scene content uses layers 0 and 1, faces use the chosen start
+through layer 30, and view aids and selection masks use layers 31 upward.
+Loading faces hold a slot too. An invalid start or exhausted pool reports
+`LoadFailed` before allocating a scene or storing bytes; unloading or a failed
+scene releases its slot, and replacing a face reuses its slot. New descendants
+receive their face's content layer before visibility checks; existing view
+mask and aid layers keep their ownership.
+
+A camera is inactive
 until its scene is indexed and it has an image target. Its order is -1, so its
 image is drawn before a host camera at order 0 samples that image. Faces use
 Z-up coordinates, an XY face plane and an orthographic camera looking down
@@ -53,10 +62,11 @@ releases the scene, camera and in-memory GLB. No target pixels are read back.
 
 A JSON-only GLB can describe groups, ellipses and rectangles through
 `RobotData` without mesh buffers. Their geometry is generated from their
-features. Feature-only transforms fill in missing glTF transforms; explicit
-glTF transforms and matrices remain authoritative. Per-axis features may
-reference a compound value or its scalar components, and bind through the
-same shared asset metadata.
+features. Feature-only transforms fill in missing glTF transform fields.
+Generated primitives use the shared view's geometry convention: a circle of
+radius 1 or a 1-by-1 rectangle, with authored width and height as its X/Y node
+scale. Per-axis features may reference a compound value or its scalar
+components, and bind through the same shared asset metadata.
 
 Neither backend is enabled by default. The host enables `webgpu` or `webgl2`
 and supplies its engine plugins. Workspaces linking this layer choose their
