@@ -36,6 +36,17 @@ anyhow = "1"
 serde-wasm-bindgen = "0.6"
 
 
+# Bevy's PBR shaders bind each material texture and sampler to a `let` before
+# sampling it. That needs WGSL's optional `texture_and_sampler_let` extension,
+# which Safari's WebGPU lacks, so there `StandardMaterial` draws nothing. This
+# copy of `bevy_pbr` 0.20.1 samples them by name instead; its README covers the
+# change. Drop the patch once a Bevy release samples them without `let`s.
+#
+# A `[patch]` applies only in the workspace being built, which for the browser
+# is this one: the wasm module is linked here.
+[patch.crates-io]
+bevy_pbr = { git = "https://github.com/semio-ai/bevy_pbr-safari-fixed", rev = "ae917f3" }
+
 [profile.release]
 opt-level = "s"
 lto = true
