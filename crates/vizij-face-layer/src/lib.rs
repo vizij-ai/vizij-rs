@@ -10,10 +10,12 @@ use arora_visuals::binding::{ElementTargets, SceneBinding, SceneBindings};
 use arora_visuals::euler::EulerWrites;
 use arora_visuals::instance::{EntityInstance, InstancePlugin, InstanceSystems};
 use arora_visuals::meta::{FeatureKind, PrimitiveShape};
+use arora_visuals::transform_gizmo::GizmoPart;
+use arora_visuals::view_layer::{is_mask, ViewLayerSystems, VIEW_LAYERS_FROM};
 use bevy::asset::io::memory::{Dir, MemoryAssetReader};
 use bevy::asset::io::AssetSourceBuilder;
 use bevy::asset::AssetApp;
-use bevy::camera::visibility::RenderLayers;
+use bevy::camera::visibility::{RenderLayers, VisibilitySystems};
 use bevy::camera::{RenderTarget, ScalingMode};
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::ecs::message::MessageCursor;
@@ -103,9 +105,16 @@ pub enum FaceEvent {
 ///
 /// Add this plugin before `AssetPlugin` (and therefore before `DefaultPlugins`)
 /// so its in-memory GLB source is registered. Face content uses layers from
-/// `first_layer` upward; the host reserves these layers for faces.
+/// `first_layer` through (but excluding)
+/// [`VIEW_LAYERS_FROM`]; layers 0 and 1 are scene content, and layers at or
+/// above that boundary belong to per-view aids and selection masks. The host
+/// reserves the entire intervening pool exclusively for this plugin. Each
+/// live or loading face holds one layer; unloading or a failed scene load
+/// releases it, and replacing an id reuses its layer even when the pool is
+/// full. An invalid start or an exhausted pool emits [`FaceEvent::LoadFailed`]
+/// before allocating scene entities or storing GLB bytes.
 pub struct FaceLayerPlugin {
-    /// The first content layer reserved by the host for faces.
+    /// The host-selected first face layer, at least 2 and below [`VIEW_LAYERS_FROM`].
     pub first_layer: usize,
 }
 
@@ -144,6 +153,12 @@ impl Plugin for FaceLayerPlugin {
             advance_faces
                 .in_set(InstanceSystems::Index)
                 .in_set(FaceLayerSystems),
+        )
+        .add_systems(
+            PostUpdate,
+            layer_descendants
+                .after(ViewLayerSystems)
+                .before(VisibilitySystems::CheckVisibility),
         );
 
         // The GLB world spawner needs the types it deserializes registered
@@ -292,7 +307,37 @@ fn load_face(world: &mut World, face: String, glb: Vec<u8>) {
             return;
         }
     };
-    if let Some(previous) = world.resource_mut::<Faces>().0.remove(&face) {
+    let previous = world.resource::<Faces>().0.get(&face).copied();
+    let first = world.resource::<FirstLayer>().0;
+    let layer = (2..VIEW_LAYERS_FROM)
+        .contains(&first)
+        .then(|| {
+            previous
+                .and_then(|root| world.get::<FaceState>(root).map(|state| state.layer))
+                .or_else(|| {
+                    (first..VIEW_LAYERS_FROM).find(|layer| {
+                        world.resource::<Faces>().0.values().all(|root| {
+                            world
+                                .get::<FaceState>(*root)
+                                .is_none_or(|state| state.layer != *layer)
+                        })
+                    })
+                })
+        })
+        .flatten();
+    let Some(layer) = layer else {
+        let error = if !(2..VIEW_LAYERS_FROM).contains(&first) {
+            format!(
+                "first_layer must be in 2..{VIEW_LAYERS_FROM}; scene and view layers are reserved"
+            )
+        } else {
+            format!("face content layer pool {first}..{VIEW_LAYERS_FROM} is exhausted")
+        };
+        world.write_message(FaceEvent::LoadFailed { face, error });
+        return;
+    };
+    if let Some(previous) = previous {
+        world.resource_mut::<Faces>().0.remove(&face);
         despawn_face(
             world,
             previous,
@@ -304,7 +349,6 @@ fn load_face(world: &mut World, face: String, glb: Vec<u8>) {
         .resource::<AssetServer>()
         .load(GltfAssetLabel::Scene(0).from_asset(format!("vizij-face://{path}")));
     let config = FaceConfig::default();
-    let layer = world.resource::<FirstLayer>().0;
     let (cx, cy, _, _) = meta.root_bounds.unwrap_or((0.0, 0.0, 5.0, 4.0));
     let camera = world
         .spawn((
@@ -348,6 +392,7 @@ fn load_face(world: &mut World, face: String, glb: Vec<u8>) {
                 animatable_names,
             },
             config,
+            RenderLayers::none().with(layer),
             Transform::default(),
             Visibility::Hidden,
         ))
@@ -383,8 +428,12 @@ fn advance_faces(world: &mut World) {
         .iter(world)
         .collect();
     for root in roots {
-        let mut state = world.entity_mut(root).take::<FaceState>().unwrap();
         let indexed = world.get::<EntityInstance>(root).unwrap().bindings.indexed;
+        let state = world.get::<FaceState>(root).unwrap();
+        if indexed && !state.config_changed && state.pending.is_empty() {
+            continue;
+        }
+        let mut state = world.entity_mut(root).take::<FaceState>().unwrap();
         if !indexed {
             let failure = world.get::<WorldAssetRoot>(state.scene).and_then(|asset| {
                 match world.resource::<AssetServer>().load_state(&asset.0) {
@@ -448,6 +497,57 @@ fn subtree(world: &World, root: Entity) -> Vec<Entity> {
     result
 }
 
+/// A hierarchy change can attach a whole pre-existing subtree. Stamp it in
+/// the same frame, including children that did not themselves change parent.
+/// Shared view parts own their aids layer, and selection may have joined a
+/// content mesh to one or more mask layers; neither belongs to this pass.
+fn layer_descendants(
+    mut commands: Commands,
+    changed: Query<Entity, Changed<ChildOf>>,
+    parents: Query<&ChildOf>,
+    children: Query<&Children>,
+    faces: Query<&FaceState>,
+    content: Query<(Option<&RenderLayers>, Has<GizmoPart>)>,
+) {
+    if changed.is_empty() {
+        return;
+    }
+    let mut stamped = HashSet::new();
+    for changed in &changed {
+        let mut ancestor = changed;
+        let layer = loop {
+            if let Ok(face) = faces.get(ancestor) {
+                break Some(face.layer);
+            }
+            match parents.get(ancestor) {
+                Ok(parent) => ancestor = parent.parent(),
+                Err(_) => break None,
+            }
+        };
+        let Some(layer) = layer else { continue };
+        for entity in std::iter::once(changed).chain(children.iter_descendants(changed)) {
+            if !stamped.insert(entity) {
+                continue;
+            }
+            let Ok((layers, aid)) = content.get(entity) else {
+                continue;
+            };
+            if aid {
+                continue;
+            }
+            let wanted = layers
+                .into_iter()
+                .flat_map(|layers| layers.iter())
+                .filter(|layer| is_mask(*layer))
+                .collect::<RenderLayers>()
+                .with(layer);
+            if layers != Some(&wanted) {
+                commands.entity(entity).insert(wanted);
+            }
+        }
+    }
+}
+
 fn index_face(world: &mut World, root: Entity, state: &mut FaceState) -> Result<bool, String> {
     let meta = world.get::<EntityInstance>(root).unwrap().meta.clone();
     let entities = subtree(world, state.scene);
@@ -458,9 +558,6 @@ fn index_face(world: &mut World, root: Entity, state: &mut FaceState) -> Result<
         if let Some(name) = world.get::<Name>(entity) {
             by_name.insert(name.as_str().to_string(), entity);
         }
-        world
-            .entity_mut(entity)
-            .insert(RenderLayers::none().with(state.layer));
     }
     for (name, initial) in &state.initial {
         if let Some(&node) = by_name.get(name) {
