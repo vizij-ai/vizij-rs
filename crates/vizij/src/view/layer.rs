@@ -147,9 +147,10 @@ pub(super) fn load(
     });
 }
 
-/// The layer releases its own asset source while the device releases its
-/// presentation camera. Only a compatibility root owns bytes in FaceAssets;
-/// its relative path can equal a path in the layer's separate memory source.
+/// The layer releases an adopted scene and its camera together at intake.
+/// The device releases pending presentation cameras and compatibility roots.
+/// Only a compatibility root owns bytes in FaceAssets; its relative path can
+/// equal a path in the layer's separate memory source.
 pub(super) fn retire(
     commands: &mut Commands,
     root: Entity,
@@ -169,15 +170,17 @@ pub(super) fn retire(
             world.write_message(layer.unload());
             if pending {
                 world.despawn(root);
+                world.despawn(camera);
             } else if let Ok(mut entity) = world.get_entity_mut(root) {
+                // The layer consumes Unload at its next intake. Until then,
+                // its instance, visibility and camera must stay consistent.
                 entity.remove::<Face>();
-                entity.insert(Visibility::Hidden);
             }
         } else {
             assets.remove(&asset_path);
             world.despawn(root);
+            world.despawn(camera);
         }
-        world.despawn(camera);
     });
 }
 
@@ -272,6 +275,36 @@ fn remember_loaded_materials(world: &mut World) {
     }
 }
 
+fn fail_load(world: &mut World, outer: Entity, error: String) {
+    let Some((face_id, camera, slot)) = world
+        .get::<EntityInstance>(outer)
+        .zip(world.get::<Face>(outer))
+        .map(|(instance, face)| (instance.id.clone(), instance.camera, face.slot))
+    else {
+        return;
+    };
+    world.resource_mut::<Slots>().release(slot);
+    world.despawn(camera);
+    world.despawn(outer);
+    world.write_message(FaceEvent::LoadFailed {
+        face_id: face_id.clone(),
+        error,
+    });
+    let previous = world
+        .query_filtered::<(Entity, &EntityInstance, &LoadReport), (With<Face>, With<Superseded>)>()
+        .iter(world)
+        .filter(|(_, instance, _)| instance.id == face_id)
+        .max_by_key(|(_, _, report)| report.serial)
+        .map(|(entity, _, _)| entity);
+    if let Some(previous) = previous {
+        world.entity_mut(previous).remove::<Superseded>();
+    } else {
+        world.resource_scope(|world, mut commands: Mut<ControlCommands>| {
+            commands.forget_view(&face_id, world.resource::<Controls>());
+        });
+    }
+}
+
 fn finish_loads(world: &mut World, mut events: Local<MessageCursor<LayerEvent>>) {
     let failures: Vec<_> = events
         .read(world.resource::<Messages<LayerEvent>>())
@@ -282,32 +315,8 @@ fn finish_loads(world: &mut World, mut events: Local<MessageCursor<LayerEvent>>)
         .collect();
     for (id, error) in failures {
         let outer = world.resource_mut::<PendingLoads>().0.remove(&id);
-        let Some(outer) = outer else { continue };
-        let Some((face_id, camera, slot)) = world
-            .get::<EntityInstance>(outer)
-            .zip(world.get::<Face>(outer))
-            .map(|(instance, face)| (instance.id.clone(), instance.camera, face.slot))
-        else {
-            continue;
-        };
-        world.resource_mut::<Slots>().release(slot);
-        world.despawn(camera);
-        world.despawn(outer);
-        world.write_message(FaceEvent::LoadFailed {
-            face_id: face_id.clone(),
-            error,
-        });
-        let previous = world.query_filtered::<(Entity, &EntityInstance, &LoadReport), (With<Face>, With<Superseded>)>()
-            .iter(world)
-            .filter(|(_, instance, _)| instance.id == face_id)
-            .max_by_key(|(_, _, report)| report.serial)
-            .map(|(entity, _, _)| entity);
-        if let Some(previous) = previous {
-            world.entity_mut(previous).remove::<Superseded>();
-        } else {
-            world.resource_scope(|world, mut commands: Mut<ControlCommands>| {
-                commands.forget_view(&face_id, world.resource::<Controls>());
-            });
+        if let Some(outer) = outer {
+            fail_load(world, outer, error);
         }
     }
 
@@ -324,6 +333,39 @@ fn finish_loads(world: &mut World, mut events: Local<MessageCursor<LayerEvent>>)
             .find(|(_, instance)| instance.id == id && instance.bindings.indexed)
             .map(|(entity, _)| entity);
         let Some(render) = render else { continue };
+        // The device supplies its own metadata. Its declared node targets
+        // must exist in the finished scene before the load is accepted.
+        let missing: Vec<_> = {
+            let Some(instance) = world.get::<EntityInstance>(outer) else {
+                continue;
+            };
+            let names: HashSet<_> = descendants(world, render)
+                .into_iter()
+                .filter_map(|entity| world.get::<Name>(entity))
+                .map(Name::as_str)
+                .collect();
+            instance
+                .meta
+                .elements
+                .iter()
+                .map(|element| element.node_name.as_str())
+                .filter(|name| !names.contains(*name))
+                .map(str::to_owned)
+                .collect()
+        };
+        if !missing.is_empty() {
+            world.write_message(LayerFace { id: id.clone() }.unload());
+            world.resource_mut::<PendingLoads>().0.remove(&id);
+            fail_load(
+                world,
+                outer,
+                format!(
+                    "its scene has no node {} that its RobotData names",
+                    missing.join(", ")
+                ),
+            );
+            continue;
+        }
         let Some(old) = world.entity_mut(outer).take::<EntityInstance>() else {
             continue;
         };
