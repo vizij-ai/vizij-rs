@@ -765,7 +765,7 @@ dependencies = [
 [[package]]
 name = "arora-visuals"
 version = "0.1.0"
-source = "git+https://github.com/semio-ai/arora-visuals?rev=38740762d28aad257f57bbd7bfe69b00fb5abaa2#38740762d28aad257f57bbd7bfe69b00fb5abaa2"
+source = "git+https://github.com/semio-ai/arora-visuals?rev=4b8d98218389666501655c82f86a6fe11d0c6aa7#4b8d98218389666501655c82f86a6fe11d0c6aa7"
 dependencies = [
  "anyhow",
  "bevy",
@@ -11575,7 +11575,7 @@ name = "vizij-face-layer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arora-visuals 0.1.0 (git+https://github.com/semio-ai/arora-visuals?rev=38740762d28aad257f57bbd7bfe69b00fb5abaa2)",
+ "arora-visuals 0.1.0 (git+https://github.com/semio-ai/arora-visuals?rev=4b8d98218389666501655c82f86a6fe11d0c6aa7)",
  "bevy",
  "log",
  "serde_json",
