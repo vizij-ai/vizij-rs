@@ -1032,3 +1032,101 @@ fn failed_scene_loading_releases_the_last_layer_and_all_face_owned_state() {
         VIEW_LAYERS_FROM - 1
     );
 }
+
+#[test]
+fn unchanged_composed_material_does_not_emit_modified_assets() {
+    use bevy::asset::{AssetEvent, AssetId};
+    use bevy::ecs::message::MessageCursor;
+
+    fn modified(
+        app: &App,
+        cursor: &mut MessageCursor<AssetEvent<StandardMaterial>>,
+        id: AssetId<StandardMaterial>,
+    ) -> usize {
+        cursor
+            .read(
+                app.world()
+                    .resource::<Messages<AssetEvent<StandardMaterial>>>(),
+            )
+            .filter(|event| matches!(event, AssetEvent::Modified { id: changed } if *changed == id))
+            .count()
+    }
+
+    let mut app = app();
+    send(
+        &mut app,
+        FaceCommand::Load {
+            face: "face".into(),
+            glb: primitive_face(),
+        },
+    );
+    let root = wait_loaded(&mut app, "face");
+    let mesh = app
+        .world()
+        .get::<EntityInstance>(root)
+        .unwrap()
+        .bindings
+        .elements["eye-element"]
+        .mesh
+        .unwrap();
+    let material = app
+        .world()
+        .get::<MeshMaterial3d<StandardMaterial>>(mesh)
+        .unwrap()
+        .0
+        .clone();
+    let mut cursor = MessageCursor::<AssetEvent<StandardMaterial>>::default();
+    app.update();
+    app.update();
+    modified(&app, &mut cursor, material.id());
+    let write = |app: &mut App, value| {
+        send(
+            app,
+            FaceCommand::SetValue {
+                face: "face".into(),
+                target: "eye-element".into(),
+                feature: Some("color".into()),
+                value: FaceValue::Triple(value),
+            },
+        )
+    };
+    let color = [0.9, 0.1, 0.2];
+    write(&mut app, color);
+    app.update();
+    app.update();
+    assert!(
+        modified(&app, &mut cursor, material.id()) > 0,
+        "a changed color invalidates the real material"
+    );
+    write(&mut app, color);
+    app.update();
+    app.update();
+    assert_eq!(
+        modified(&app, &mut cursor, material.id()),
+        0,
+        "equal composed fields must not re-invalidate the asset"
+    );
+    app.world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .get_mut(&material)
+        .unwrap()
+        .base_color = Color::BLACK;
+    app.update();
+    app.update();
+    modified(&app, &mut cursor, material.id());
+    write(&mut app, color);
+    app.update();
+    app.update();
+    assert!(
+        modified(&app, &mut cursor, material.id()) > 0,
+        "the same host value restores a material changed elsewhere"
+    );
+    let actual = app
+        .world()
+        .resource::<Assets<StandardMaterial>>()
+        .get(&material)
+        .unwrap()
+        .base_color
+        .to_linear();
+    assert_eq!([actual.red, actual.green, actual.blue], color);
+}
