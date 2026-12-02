@@ -22,3 +22,17 @@ log = "0.4"
 default = []
 webgpu = ["bevy/webgpu"]
 webgl2 = ["bevy/webgl2"]
+# Host window/input plumbing for the example; GPU backends remain opt-in.
+view-example = [
+    "bevy/bevy_winit", "bevy/bevy_log", "bevy/multi_threaded",
+    "bevy/keyboard", "bevy/mouse",
+]
+
+[[example]]
+name = "view"
+path = "examples/view.rs"
+required-features = ["view-example"]
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Native examples and all-target hooks need an explicit window-system backend.
+bevy = { version = "0.20", default-features = false, features = ["x11"] }
