@@ -100,16 +100,27 @@ fn compose_material(world: &mut World, mesh: Entity) {
             *channel = surface.base[i] * diffuse + surface.emissive[i] * surface.intensity;
         }
     }
+    let base_color = Color::linear_rgba(rgb[0], rgb[1], rgb[2], surface.opacity);
+    let alpha_mode = if surface.opacity < 1.0 {
+        AlphaMode::Blend
+    } else {
+        AlphaMode::Opaque
+    };
+    if world
+        .resource::<Assets<StandardMaterial>>()
+        .get(&handle)
+        .is_some_and(|material| {
+            material.base_color == base_color && material.alpha_mode == alpha_mode
+        })
+    {
+        return;
+    }
     if let Some(mut material) = world
         .resource_mut::<Assets<StandardMaterial>>()
         .get_mut(&handle)
     {
-        material.base_color = Color::linear_rgba(rgb[0], rgb[1], rgb[2], surface.opacity);
-        material.alpha_mode = if surface.opacity < 1.0 {
-            AlphaMode::Blend
-        } else {
-            AlphaMode::Opaque
-        };
+        material.base_color = base_color;
+        material.alpha_mode = alpha_mode;
     }
 }
 
