@@ -104,6 +104,7 @@ fn select(
                     modes: Some(vec![Mode::Translate]),
                     local: false,
                     colors: None,
+                    ring_colors: None,
                     size: None,
                     face_viewer: true,
                 },
