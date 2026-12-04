@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Render-only face view</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #eee; font-family: sans-serif; }
+  body { display: grid; grid-template-rows: auto 1fr; }
+  p { margin: 0; padding: 1rem; }
+  main { min-height: 0; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; outline: none; }
+</style>
+<p>Click a part to select and move it. H holds the eyes, R releases them, Escape cancels a drag.</p>
+<main><canvas id="face-canvas" tabindex="0"></canvas></main>
+<script type="module">
+  import init from './pkg/view.js';
+  await init();
+</script>

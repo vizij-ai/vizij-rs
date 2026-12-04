@@ -115,19 +115,26 @@ fn read_captions(
 /// Give every face an overlay on its camera, and take down the overlays of
 /// faces gone.
 fn keep_overlays(
-    faces: Query<(Entity, &EntityInstance)>,
-    overlays: Query<(Entity, &CaptionOverlay)>,
+    faces: Query<(Entity, &EntityInstance), With<Face>>,
+    mut overlays: Query<(Entity, &CaptionOverlay, &mut UiTargetCamera)>,
     font: Option<Res<CaptionFont>>,
     mut commands: Commands,
 ) {
-    for (overlay, CaptionOverlay { face }) in &overlays {
-        if faces.get(*face).is_err() {
+    for (overlay, CaptionOverlay { face }, mut target) in &mut overlays {
+        let Ok((_, instance)) = faces.get(*face) else {
             commands.entity(overlay).despawn();
+            continue;
+        };
+        if target.0 != instance.camera {
+            target.0 = instance.camera;
         }
     }
     let Some(font) = font else { return };
     for (entity, face) in &faces {
-        if overlays.iter().any(|(_, overlay)| overlay.face == entity) {
+        if overlays
+            .iter()
+            .any(|(_, overlay, _)| overlay.face == entity)
+        {
             continue;
         }
         commands.spawn((
