@@ -1318,6 +1318,7 @@ fn shared_view_controls_and_selection_stay_scoped_and_leave_image_output_clean()
                 modes: Some(vec![Mode::Translate]),
                 local: true,
                 colors: None,
+                ring_colors: None,
                 size: None,
                 face_viewer: false,
             },
