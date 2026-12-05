@@ -105,6 +105,7 @@ fn select(
                     local: false,
                     colors: None,
                     ring_colors: None,
+                    ring_axes: None,
                     size: None,
                     face_viewer: true,
                 },
