@@ -13,7 +13,7 @@ bevy = { version = "0.20", default-features = false, features = [
     "bevy_gltf", "bevy_scene", "morph",
 ] }
 # TODO(semio-agent): replace the shared asset layer's temporary revision with a release.
-arora-visuals = { git = "https://github.com/semio-ai/arora-visuals", rev = "55649485c1da257a4997d5ffc2d6bb828f357e95", features = ["view"] }
+arora-visuals = { git = "https://github.com/semio-ai/arora-visuals", rev = "bb11869f5a895f7a74baf60eb2c1bad002c712d5", features = ["view"] }
 serde_json.workspace = true
 anyhow.workspace = true
 log = "0.4"
