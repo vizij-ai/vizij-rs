@@ -87,6 +87,35 @@ jobs:
         run: |
           cargo ndk -t arm64-v8a -P 26 check -p vizij --lib --no-default-features --features studio
 
+  # Each backend is checked in a separate Cargo invocation so WebGL 2 cannot
+  # silently enable its features in a WebGPU host through feature unification.
+  face-layer-wasm:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [webgpu, webgl2]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: face-layer-${{ matrix.backend }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check the face layer (${{ matrix.backend }})
+        run: cargo check --locked -p vizij-face-layer --target wasm32-unknown-unknown --features ${{ matrix.backend }}
+      - name: Keep WebGL 2 out of the WebGPU feature graph
+        if: matrix.backend == 'webgpu'
+        run: |
+          cargo tree --locked -p vizij-face-layer --target wasm32-unknown-unknown --features webgpu -e features -i bevy_render > face-layer-features.txt
+          cat face-layer-features.txt
+          if grep -Eq 'feature "webgl2?"' face-layer-features.txt; then
+            echo "The WebGPU face layer enables WebGL features." >&2
+            exit 1
+          fi
+
   wasm:
     runs-on: ubuntu-latest
     steps:
