@@ -150,12 +150,13 @@ mod tests {
                 }],
             },
         ];
-        let stamp = UNIX_EPOCH + Duration::new(1_700_000_000, 5);
+        // Whole 100 ns ticks: a Windows `SystemTime` holds nothing finer.
+        let stamp = UNIX_EPOCH + Duration::new(1_700_000_000, 500);
         let report = report(59.84, &faces, stamp);
         let message = DiagnosticArray::try_from(report).expect("a DiagnosticArray value");
 
         assert_eq!(message.header.stamp.sec, 1_700_000_000);
-        assert_eq!(message.header.stamp.nanosec, 5);
+        assert_eq!(message.header.stamp.nanosec, 500);
         let statuses: Vec<(u8, &str, &str)> = message
             .status
             .iter()
