@@ -102,6 +102,13 @@ the browser module, attached to the `vizij-v<version>` GitHub release.
   `ViewEvent::CancelDrag` and says what is held through the view's
   `HeldModifiers`, which keeps only the last state set before a frame takes
   it. The browser module exposes both as `cancelDrag` and `setModifiers`.
+- The local Piper provider (`tts-piper`) builds and runs on Windows x64,
+  with MSVC, CMake 3.26+ and LLVM (bindgen's libclang). Windows has no
+  rpath, so binaries delay-load `piper.dll`, and the provider loads it
+  and its `onnxruntime.dll` by full path from the Piper cache before the
+  first synthesis, ahead of System32's older `onnxruntime.dll`. An app
+  run on a machine without that cache loads them from beside its exe,
+  and a missing DLL fails the `say` call instead of the process.
 
 ### Changed
 

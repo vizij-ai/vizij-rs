@@ -70,6 +70,8 @@ impl Synthesizer {
     }
 
     pub fn new(model: &str, config: Option<&str>, espeak_data: &str) -> Result<Self, String> {
+        #[cfg(windows)]
+        dll::load()?;
         let m = CString::new(model).map_err(|e| e.to_string())?;
         let c = match config {
             Some(c) => Some(CString::new(c).map_err(|e| e.to_string())?),
@@ -153,6 +155,68 @@ impl Synthesizer {
 impl Drop for Synthesizer {
     fn drop(&mut self) {
         unsafe { ffi::piper_free(self.raw) }
+    }
+}
+
+/// Windows has no rpath, so a binary that links libpiper delay-loads
+/// `piper.dll` (`/DELAYLOAD`, from this crate's build script and its
+/// consumers'), and `load` loads it before the first call into it.
+/// Both DLLs load by full path from the build's Piper install, `onnxruntime.dll`
+/// first: `piper.dll`'s import of it then binds to the module already loaded,
+/// not to System32's older `onnxruntime.dll`, which the search order reaches
+/// before PATH. Without that install (an app run on another machine),
+/// `piper.dll` loads by name, from beside the executable, with the
+/// `onnxruntime.dll` shipped there. A DLL that fails to load is an error here;
+/// left to the delay-load helper, it would end the process at the first call.
+#[cfg(windows)]
+mod dll {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::OnceLock;
+
+    /// A DLL loaded by full path resolves its own imports from its directory.
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+    }
+
+    /// Load libpiper's DLLs once per process; they stay loaded.
+    pub(crate) fn load() -> Result<(), String> {
+        static LOADED: OnceLock<Result<(), String>> = OnceLock::new();
+        LOADED
+            .get_or_init(|| {
+                let install = Path::new(env!("VIZIJ_PIPER_INSTALL_DIR"));
+                let piper = install.join("piper.dll");
+                if piper.exists() {
+                    load_library(
+                        &install.join("lib").join("onnxruntime.dll"),
+                        LOAD_WITH_ALTERED_SEARCH_PATH,
+                    )?;
+                    load_library(&piper, LOAD_WITH_ALTERED_SEARCH_PATH)
+                } else {
+                    load_library(Path::new("piper.dll"), 0)
+                }
+            })
+            .clone()
+    }
+
+    fn load_library(path: &Path, flags: u32) -> Result<(), String> {
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `name` is a NUL-terminated UTF-16 path, and no module handle
+        // is kept, so nothing can use it after a free.
+        let module = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), flags) };
+        if module.is_null() {
+            Err(format!(
+                "load {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ))
+        } else {
+            Ok(())
+        }
     }
 }
 
