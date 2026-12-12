@@ -191,7 +191,8 @@ mod tests {
 
     #[test]
     fn a_png_frame_is_a_sensor_msgs_compressed_image() {
-        let stamp = UNIX_EPOCH + Duration::new(1_700_000_000, 42);
+        // Whole 100 ns ticks: a Windows `SystemTime` holds nothing finer.
+        let stamp = UNIX_EPOCH + Duration::new(1_700_000_000, 4_200);
         let value = compressed_frame(
             PNG_FORMAT,
             vec![0x89, b'P', b'N', b'G'],
@@ -207,7 +208,7 @@ mod tests {
         assert_eq!(image.header.frame_id, "hugo_latest");
         assert_eq!(
             (image.header.stamp.sec, image.header.stamp.nanosec),
-            (1_700_000_000, 42)
+            (1_700_000_000, 4_200)
         );
     }
 

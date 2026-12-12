@@ -51,6 +51,19 @@ jobs:
       - run: cargo clippy -p vizij --features ros2-zenoh --bins -- -D warnings
       - run: cargo fmt --all -- --check
 
+  # The `rust` job's test passes on Windows, which no other job builds; the
+  # runner image carries the MSVC, CMake and LLVM the Piper build needs.
+  rust-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --workspace --all-features --exclude vizij
+      - run: cargo test -p vizij --features ros2-dds,studio,tts-piper
+
   # The `vizij` library on the targets its other entry points build for: the
   # browser module (wasm32, no desktop half) and the Android activity (arm64,
   # the native driver with a headless front end and the Studio bridge).
