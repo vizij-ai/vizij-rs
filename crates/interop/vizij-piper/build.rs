@@ -11,11 +11,13 @@
 //! 4. Bakes the resulting paths in as compile-time defaults (overridable at run
 //!    time via `PIPER_VOICE` / `PIPER_VOICE_CONFIG` / `PIPER_ESPEAK_DATA`).
 //!
-//! Artifacts land in `~/.cache/vizij-piper` (override: `VIZIJ_PIPER_CACHE`), so
-//! they survive `cargo clean` and are shared across checkouts. Network is needed
-//! only on the first build.
+//! Artifacts land in `~/.cache/vizij-piper` (`%USERPROFILE%\.cache\vizij-piper`
+//! on Windows; override: `VIZIJ_PIPER_CACHE`), so they survive `cargo clean` and
+//! are shared across checkouts. Network is needed only on the first build.
 
 use std::env;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -39,9 +41,6 @@ const VOICE_URL_DIR: &str =
 
 fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os == "windows" {
-        panic!("vizij-piper: Windows is not supported yet (libpiper build scripting)");
-    }
 
     let cache = cache_dir();
     std::fs::create_dir_all(&cache).expect("create the vizij-piper cache dir");
@@ -49,7 +48,8 @@ fn main() {
     let install = build_libpiper(&cache);
     let (voice, voice_config) = provision_voice(&cache);
 
-    // Link + rpath (the dylibs stay in the cache install; rpath finds them).
+    // The shared libraries stay in the cache install: an rpath finds them, and
+    // on Windows the library loads them from there itself.
     println!("cargo:rustc-link-search=native={}", install.display());
     println!(
         "cargo:rustc-link-search=native={}",
@@ -57,19 +57,34 @@ fn main() {
     );
     println!("cargo:rustc-link-lib=dylib=piper");
     println!("cargo:rustc-link-lib=dylib=onnxruntime");
-    // Linux: old-style DT_RPATH (transitive) — RUNPATH would not be searched
-    // when libpiper.so resolves its own libonnxruntime dependency.
-    if target_os == "linux" {
-        println!("cargo:rustc-link-arg=-Wl,--disable-new-dtags");
+    if target_os == "windows" {
+        // Windows has no rpath. A binary delay-loads piper.dll instead, and the
+        // library loads it, and the onnxruntime.dll it imports, by full path
+        // from the install before its first call into it (`dll` in lib.rs).
+        // `delayimp` holds MSVC's delay-load helper; it reaches consumers' links,
+        // and the link-arg does not.
+        println!("cargo:rustc-link-arg=/DELAYLOAD:piper.dll");
+        println!("cargo:rustc-link-lib=delayimp");
+        println!(
+            "cargo:rustc-env=VIZIJ_PIPER_INSTALL_DIR={}",
+            install.display()
+        );
+    } else {
+        // Linux: old-style DT_RPATH (transitive) — RUNPATH would not be
+        // searched when libpiper.so resolves its own libonnxruntime dependency.
+        if target_os == "linux" {
+            println!("cargo:rustc-link-arg=-Wl,--disable-new-dtags");
+        }
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", install.display());
+        println!(
+            "cargo:rustc-link-arg=-Wl,-rpath,{}",
+            install.join("lib").display()
+        );
     }
-    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", install.display());
-    println!(
-        "cargo:rustc-link-arg=-Wl,-rpath,{}",
-        install.join("lib").display()
-    );
     // Exported over the DEP_PIPER_* channel (`links = "piper"`): the link-args
     // above cover only THIS crate's artifacts, so a consumer binary must add
-    // the rpath itself — from DEP_PIPER_INSTALL_DIR in its own build script.
+    // the rpath itself — from DEP_PIPER_INSTALL_DIR in its own build script —
+    // or, on Windows, `/DELAYLOAD:piper.dll`.
     println!("cargo:install_dir={}", install.display());
 
     // Baked-in defaults the library falls back to when the env vars are unset.
@@ -93,18 +108,21 @@ fn cache_dir() -> PathBuf {
     if let Ok(dir) = env::var("VIZIJ_PIPER_CACHE") {
         return PathBuf::from(dir);
     }
-    let home = env::var("HOME").expect("HOME (or set VIZIJ_PIPER_CACHE)");
-    PathBuf::from(home).join(".cache/vizij-piper")
+    env::home_dir()
+        .expect("a home directory (or set VIZIJ_PIPER_CACHE)")
+        .join(".cache")
+        .join("vizij-piper")
 }
 
 /// Build libpiper once per (commit, target); reuse the cached install afterward.
 fn build_libpiper(cache: &Path) -> PathBuf {
     let target = env::var("TARGET").unwrap();
     let install = cache.join(format!("libpiper-{}-{target}", &PIPER_COMMIT[..12]));
-    let lib_name = if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        "libpiper.dylib"
-    } else {
-        "libpiper.so"
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let lib_name = match target_os.as_str() {
+        "macos" => "libpiper.dylib",
+        "windows" => "piper.dll",
+        _ => "libpiper.so",
     };
     if install.join(lib_name).exists() && install.join("espeak-ng-data").exists() {
         return install;
@@ -117,10 +135,15 @@ fn build_libpiper(cache: &Path) -> PathBuf {
     let src = cache.join(format!("src-{}", &PIPER_COMMIT[..12]));
     if !src.join("libpiper/CMakeLists.txt").exists() {
         let url = format!("https://github.com/OHF-Voice/piper1-gpl/archive/{PIPER_COMMIT}.tar.gz");
-        run(Command::new("sh").arg("-c").arg(format!(
-            "curl -fsSL '{url}' | tar xz -C '{}'",
-            cache.display()
-        )));
+        let tarball = cache.join(format!("piper1-gpl-{}.tar.gz", &PIPER_COMMIT[..12]));
+        download(&url, &tarball);
+        // cmake's tar, not the system's: on Windows the PATH can put GNU tar
+        // (Git's) first, which reads a `C:` path as a remote host.
+        run(Command::new("cmake")
+            .current_dir(cache)
+            .args(["-E", "tar", "xzf"])
+            .arg(&tarball));
+        let _ = std::fs::remove_file(&tarball);
         let unpacked = cache.join(format!("piper1-gpl-{PIPER_COMMIT}"));
         std::fs::rename(&unpacked, &src).expect("rename the unpacked piper source");
         assert!(
@@ -143,6 +166,8 @@ fn build_libpiper(cache: &Path) -> PathBuf {
     // current_dir(cache): libpiper's CMakeLists writes paths relative to the
     // working directory (a `download/` dir when it fetches onnxruntime
     // itself) — keep anything it writes in the cache, never in the crate.
+    // `:PATH` makes CMake store the paths with forward slashes: its generated
+    // install script quotes them, where a Windows `\` reads as an escape.
     run(Command::new("cmake")
         .current_dir(cache)
         .arg("-B")
@@ -150,36 +175,62 @@ fn build_libpiper(cache: &Path) -> PathBuf {
         .arg("-S")
         .arg(src.join("libpiper"))
         .arg("-DCMAKE_BUILD_TYPE=Release")
-        .arg(format!("-DCMAKE_INSTALL_PREFIX={}", install.display()))
-        .arg(format!("-DONNXRUNTIME_DIR={}", onnxruntime.display())));
+        .arg(format!("-DCMAKE_INSTALL_PREFIX:PATH={}", install.display()))
+        .arg(format!("-DONNXRUNTIME_DIR:PATH={}", onnxruntime.display())));
     // espeak-ng's data compiler resolves `../phsource` / `../dictsource`
     // relative to ESPEAK_DATA_PATH (the external project's build dir), i.e. one
     // level ABOVE it — where nothing puts them. Pre-plant symlinks to the
     // (future) espeak checkout; they dangle until the external project clones,
     // then resolve. Observed as `phsource/intonation: No such file or
-    // directory` during `Compile intonations` otherwise.
-    let espeak_src = build.join("espeak_ng/src");
-    std::fs::create_dir_all(&espeak_src).expect("create the espeak src dir");
-    for dir in ["phsource", "dictsource"] {
-        let link = espeak_src.join(dir);
-        let target = espeak_src.join("espeak_ng_external").join(dir);
-        let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(&target, &link).expect("plant the espeak data symlink");
+    // directory` during `Compile intonations` otherwise. (Not on Windows,
+    // where symlinks need Developer Mode — and upstream's Windows build does
+    // without them.)
+    if target_os != "windows" {
+        let espeak_src = build.join("espeak_ng/src");
+        std::fs::create_dir_all(&espeak_src).expect("create the espeak src dir");
+        for dir in ["phsource", "dictsource"] {
+            let link = espeak_src.join(dir);
+            let target = espeak_src.join("espeak_ng_external").join(dir);
+            let _ = std::fs::remove_file(&link);
+            symlink(&target, &link).expect("plant the espeak data symlink");
+        }
     }
     // Sequential on purpose: espeak-ng's data generation is order-sensitive
     // under a parallel make, and cargo exports its jobserver through MAKEFLAGS
-    // (which would re-parallelize the child make) — scrub it.
-    run(Command::new("cmake")
+    // (which would re-parallelize the child make) — scrub it. `--config`
+    // matters to multi-config generators (Visual Studio on Windows); the
+    // others ignore it.
+    let mut cmake_build = Command::new("cmake");
+    cmake_build
         .current_dir(cache)
         .arg("--build")
         .arg(&build)
+        .args(["--config", "Release"])
         .env_remove("MAKEFLAGS")
         .env_remove("MFLAGS")
-        .env_remove("CARGO_MAKEFLAGS"));
+        .env_remove("CARGO_MAKEFLAGS");
+    if target_os == "windows" {
+        // A labelled stopgap. The espeak-ng commit the pinned libpiper builds
+        // tests `__has_include_next` in its compat headers; MSVC lacks it, and
+        // MSVC 19.52 (Visual Studio 2026) rejects the undefined macro (C7780)
+        // where 19.44 only warns. Every cl.exe reads `CL`, so a forced include
+        // defines it as 0. It is redundant, and can go, from a PIPER_COMMIT
+        // that includes piper1-gpl's own patch for this (80406f1).
+        let shim = src.join("msvc-has-include-next.h");
+        std::fs::write(
+            &shim,
+            "#ifndef __has_include_next\n#define __has_include_next(header) 0\n#endif\n",
+        )
+        .expect("write the MSVC __has_include_next shim");
+        let cl = env::var("CL").unwrap_or_default();
+        cmake_build.env("CL", format!("{cl} /FI\"{}\"", shim.display()));
+    }
+    run(&mut cmake_build);
     run(Command::new("cmake")
         .current_dir(cache)
         .arg("--install")
-        .arg(&build));
+        .arg(&build)
+        .args(["--config", "Release"]));
     // Guarantee the onnxruntime shared libraries are staged: on some platforms
     // libpiper's install step does not carry its prebuilt onnxruntime along —
     // pull any missing ones over from the build tree.
@@ -205,10 +256,12 @@ fn build_libpiper(cache: &Path) -> PathBuf {
 }
 
 /// Lay out onnxruntime as libpiper's CMakeLists reads `ONNXRUNTIME_DIR`:
-/// `include/` with the C and C++ API headers, `lib/` with the shared library
-/// under the name the linker searches and under the install name the library
-/// records, which is what libpiper's dependency on it names. Idempotent: the
-/// layout is cached per version and platform.
+/// `include/` with the C and C++ API headers, `lib/` with the library under
+/// the name the linker searches and, on Linux and macOS, also under the
+/// install name the library records, which is what libpiper's dependency on it
+/// names. On Windows the linker reads the import library `onnxruntime.lib`,
+/// which names the DLL itself. Idempotent: the layout is cached per version
+/// and platform.
 fn provision_onnxruntime(cache: &Path) -> PathBuf {
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
@@ -216,28 +269,33 @@ fn provision_onnxruntime(cache: &Path) -> PathBuf {
         ("linux", "x86_64") => (
             "linux-x64",
             "libonnxruntime.so",
-            "libonnxruntime.so.1".to_string(),
+            Some("libonnxruntime.so.1".to_string()),
         ),
         ("linux", "aarch64") => (
             "linux-arm64",
             "libonnxruntime.so",
-            "libonnxruntime.so.1".to_string(),
+            Some("libonnxruntime.so.1".to_string()),
         ),
         ("macos", "x86_64") => (
             "osx-x64",
             "libonnxruntime.dylib",
-            format!("libonnxruntime.{ONNXRUNTIME_VERSION}.dylib"),
+            Some(format!("libonnxruntime.{ONNXRUNTIME_VERSION}.dylib")),
         ),
         ("macos", "aarch64") => (
             "osx-arm64",
             "libonnxruntime.dylib",
-            format!("libonnxruntime.{ONNXRUNTIME_VERSION}.dylib"),
+            Some(format!("libonnxruntime.{ONNXRUNTIME_VERSION}.dylib")),
         ),
+        ("windows", "x86_64") => ("win-x64", "onnxruntime.lib", None),
+        ("windows", "aarch64") => ("win-arm64", "onnxruntime.lib", None),
         _ => panic!("vizij-piper: no prebuilt onnxruntime for {arch} {os}"),
     };
     let dir = cache.join(format!("onnxruntime-{ONNXRUNTIME_VERSION}-{rid}"));
     let lib = dir.join("lib");
-    if lib.join(file).exists() && lib.join(&install_name).exists() && dir.join("include").exists() {
+    let named = install_name
+        .as_ref()
+        .is_none_or(|name| lib.join(name).exists());
+    if lib.join(file).exists() && named && dir.join("include").exists() {
         return dir;
     }
     let package = cache.join(format!("onnxruntime-{ONNXRUNTIME_VERSION}.nupkg"));
@@ -252,21 +310,24 @@ fn provision_onnxruntime(cache: &Path) -> PathBuf {
     }
     let unpacked = cache.join(format!("onnxruntime-{ONNXRUNTIME_VERSION}-nupkg"));
     let _ = std::fs::remove_dir_all(&unpacked);
-    run(Command::new("unzip")
-        .arg("-q")
+    std::fs::create_dir_all(&unpacked).expect("create the onnxruntime unpack dir");
+    // cmake's tar reads zip archives and extracts only the members matching
+    // the patterns. Not `unzip`: a Windows PATH has none outside Git Bash.
+    run(Command::new("cmake")
+        .current_dir(&unpacked)
+        .args(["-E", "tar", "xf"])
         .arg(&package)
         .arg("build/native/include/*")
-        .arg(format!("runtimes/{rid}/native/*"))
-        .arg("-d")
-        .arg(&unpacked));
+        .arg(format!("runtimes/{rid}/native/*")));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create the onnxruntime dir");
     std::fs::rename(unpacked.join("build/native/include"), dir.join("include"))
         .expect("move the onnxruntime headers into place");
     std::fs::rename(unpacked.join(format!("runtimes/{rid}/native")), &lib)
         .expect("move the onnxruntime libraries into place");
-    std::os::unix::fs::symlink(file, lib.join(&install_name))
-        .expect("link the onnxruntime library under its install name");
+    if let Some(name) = install_name {
+        symlink(file, lib.join(name)).expect("link the onnxruntime library under its install name");
+    }
     let _ = std::fs::remove_dir_all(&unpacked);
     dir
 }
@@ -321,9 +382,26 @@ fn ensure_soname_links(lib_dir: &Path) {
         };
         let link = lib_dir.join(format!("{}.so.{major}", &name[..so_pos]));
         if !link.exists() {
-            std::os::unix::fs::symlink(entry.path(), &link).expect("create the SONAME symlink");
+            symlink(entry.path(), &link).expect("create the SONAME symlink");
         }
     }
+}
+
+/// The build script compiles for the host, so a Windows host needs `symlink` to
+/// compile. A Windows target never calls it: it plants no espeak links, its
+/// onnxruntime needs no second name, and it installs no `.so` libraries. Only
+/// a Unix target built on a Windows host reaches this error. The signature is
+/// std's, so the call sites read (and lint) the same on every host.
+#[cfg(not(unix))]
+fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "building libpiper for a Unix target needs a Unix host (symlink {} -> {})",
+            link.as_ref().display(),
+            target.as_ref().display()
+        ),
+    ))
 }
 
 /// Download the default voice (model + config) and patch the model for

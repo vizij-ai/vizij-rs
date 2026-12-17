@@ -133,6 +133,13 @@ fn create_test_node(domain_id: u16, name_suffix: &str) -> (Context, ros2_client:
               unicast-peer/interface config); this runs on Linux CI. To run locally, ensure an \
               active multicast-capable interface and use --ignored."
 )]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "Stopgap: live DDS is unreliable on Windows hosts, where rustdds fails the whole \
+              context when any interface refuses its multicast sender (a disconnected adapter's \
+              169.254 address does); this runs on Linux CI. Use --ignored on a host whose \
+              interfaces are all up."
+)]
 async fn the_look_at_skill_serves_the_standard_contract_on_the_vizij_device() {
     let _ = env_logger::builder()
         .parse_filters("warn")
@@ -372,6 +379,13 @@ fn ros4hri_topic_of(key: &str) -> String {
     ignore = "DDS multicast SPDP discovery is unreliable on macOS loopback (rustdds has no \
               unicast-peer/interface config); this runs on Linux CI. To run locally, ensure an \
               active multicast-capable interface and use --ignored."
+)]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "Stopgap: live DDS is unreliable on Windows hosts, where rustdds fails the whole \
+              context when any interface refuses its multicast sender (a disconnected adapter's \
+              169.254 address does); this runs on Linux CI. Use --ignored on a host whose \
+              interfaces are all up."
 )]
 async fn a_free_input_takes_a_published_data_topic() {
     use arora_bridge_ros2::conversions::topic_name;

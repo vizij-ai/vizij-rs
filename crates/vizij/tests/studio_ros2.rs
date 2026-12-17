@@ -242,6 +242,13 @@ async fn a_feedback_holds_its_target_s_type_from_the_rest_on() {
               unicast-peer/interface config); this runs on Linux CI. To run locally, ensure an \
               active multicast-capable interface and use --ignored."
 )]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "Stopgap: live DDS is unreliable on Windows hosts, where rustdds fails the whole \
+              context when any interface refuses its multicast sender (a disconnected adapter's \
+              169.254 address does); this runs on Linux CI. Use --ignored on a host whose \
+              interfaces are all up."
+)]
 async fn a_float_published_on_each_form_s_topic_moves_the_face_and_its_feedback() {
     use arora_bridge_ros2::msg_types::{Float64, MessageType};
     use rand::RngExt;

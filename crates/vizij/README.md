@@ -484,13 +484,19 @@ everything itself — cmake-builds libpiper (espeak-ng + onnxruntime) from a
 pinned commit and downloads + alignment-patches the default voice
 (`en_US-lessac-medium`) — cached in `~/.cache/vizij-piper` (override:
 `VIZIJ_PIPER_CACHE`), so it survives `cargo clean` and only needs the network
-once. Build-time prerequisite: `cmake` and a C++ toolchain; runtime: nothing.
+once. Build-time prerequisites: `cmake` (3.26+), a C++ toolchain, and libclang
+for bindgen (on Windows: install LLVM, and set `LIBCLANG_PATH` to its `bin` if
+bindgen does not find it); runtime: nothing. On Windows, which has no rpath,
+binaries delay-load `piper.dll`, and `vizij-piper` loads it and its
+`onnxruntime.dll` by full path from the cache install before the first
+synthesis, ahead of the older `onnxruntime.dll` System32 ships. An app run on
+a machine without that install loads them from beside its exe: ship
+`piper.dll` and `onnxruntime.dll` there.
 Pick another Piper voice at run time with `PIPER_VOICE` / `PIPER_VOICE_CONFIG`
 (and `PIPER_ESPEAK_DATA` for a custom espeak data dir); the `voice` call
 parameter is ignored by this provider. The viseme stream is espeak-ng's
 phonemes mapped to the standard shapes by articulation. Note: this feature
-links GPLv3 code (libpiper/espeak-ng); default builds stay GPL-free. Windows
-is not supported yet.
+links GPLv3 code (libpiper/espeak-ng); default builds stay GPL-free.
 
 **AWS — the cloud provider (default build):** with no feature flag, `say` calls
 the Vizij TTS cloud function — AWS Polly behind an HTTP endpoint — so there is

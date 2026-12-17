@@ -10,6 +10,12 @@ fn main() {
     if env::var("CARGO_FEATURE_TTS_PIPER").is_err() {
         return;
     }
+    // Windows has no rpath: the binary delay-loads piper.dll, which
+    // vizij-piper then loads by full path from its install.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rustc-link-arg=/DELAYLOAD:piper.dll");
+        return;
+    }
     let install =
         env::var("DEP_PIPER_INSTALL_DIR").expect("vizij-piper exports DEP_PIPER_INSTALL_DIR");
     // Linux: emit old-style DT_RPATH (not DT_RUNPATH). RUNPATH is not searched
