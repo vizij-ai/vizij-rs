@@ -10,10 +10,11 @@
 //! blending. The page's [`ViewOptions`] frame every face; a face's own
 //! [`FaceView`] overrides them for that face.
 //!
-//! A face enters as GLB bytes: [`meta`] reads the bindings and the bundle
-//! from them, and the scene loads them through the in-memory asset source
-//! ([`FaceAssets`]), so the view never touches a file system — the same path
-//! on desktop, in the browser and on Android. A face comes into view once
+//! A face enters as GLB bytes: meta reads the device's bundle, and the
+//! render-only face layer loads its RobotData and scene. FaceAssets registers
+//! both the layer and the compatibility source for plain glTF before the
+//! asset plugin. Neither path touches a file system — the same on desktop,
+//! in the browser and on Android. A face comes into view once
 //! indexed, and is ready once the GPU has drawn every mesh visible to its
 //! camera ([`EntityInstance::ready`], [`drawn`]). A mesh shown later, and
 //! what is drawn over the meshes (captions, the selection outline), may
@@ -68,6 +69,7 @@ pub mod captions;
 pub mod diagnostics;
 pub mod frames;
 pub use arora_visuals::hold;
+mod layer;
 pub mod meta;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod snapshot;
@@ -117,10 +119,9 @@ use arora_visuals::value::Decoded;
 use hold::{HoldTarget, Holds};
 use meta::{AssetMeta, Binding, FaceMeta, FeatureKind, PrimitiveShape};
 
-/// The in-memory asset source the faces' GLBs are served from: a loaded
-/// face's bytes live here under a path of their own until the face is
-/// unloaded, and its scene loads `mem://<path>`. Registered before the asset
-/// plugin ([`FaceAssets::register`]).
+/// The in-memory source for plain glTF compatibility. RobotData faces are
+/// served by the face layer's own source; both are registered before the
+/// asset plugin. A compatibility scene loads from mem until unloaded.
 #[derive(Resource, Clone)]
 pub struct FaceAssets {
     dir: Dir,
@@ -133,10 +134,11 @@ impl FaceAssets {
     /// The asset source's name, the scheme of every face's asset path.
     pub const SOURCE: &'static str = "mem";
 
-    /// Register the `mem` source on `app` — before `DefaultPlugins`, which the
-    /// asset plugin's construction requires — and keep the handle as a
-    /// resource. The returned clone pushes the first face.
+    /// Register the face layer and memory source before DefaultPlugins,
+    /// which the asset plugin's construction requires. The returned clone
+    /// serves compatibility GLBs through the same memory source.
     pub fn register(app: &mut App) -> Self {
+        layer::register(app);
         let assets = Self {
             dir: Dir::default(),
             pushes: Arc::new(AtomicU32::new(0)),
@@ -161,7 +163,10 @@ impl FaceAssets {
 
     /// Stop serving the GLB at `path`.
     pub fn remove(&self, path: &str) {
-        self.dir.remove_asset(Path::new(path));
+        // A pending layer-backed load owns no compatibility asset.
+        if !path.is_empty() {
+            self.dir.remove_asset(Path::new(path));
+        }
     }
 
     /// The scene asset of the GLB served at `path`.
@@ -658,13 +663,10 @@ pub struct OffscreenTarget(pub Handle<Image>);
 /// (its authored bounds), so slots this far apart never share a camera's
 /// frustum.
 ///
-/// Every face is drawn on the default render layer and every face camera
-/// draws it, so distance alone keeps one face out of another's camera. The
-/// selection outline relies on that too: a selected mesh joins the mask of
-/// every outlined view whose layers it shares — every face camera — and only
-/// the other cameras' frustums keep it out of their masks. The render layers
-/// above the default are the shared layer's, given per view for the outline's
-/// mask and quad.
+/// The device's world positions remain separated for both rendering paths.
+/// RobotData faces also have the render-only layer's separate content layers;
+/// plain glTF shares the default content layer. Each camera's selection mask
+/// and outline use the shared layer's reserved view layers.
 pub const SLOT_STRIDE: f32 = 1000.0;
 
 /// The slots in use, so an unloaded face's slot goes back to the pool.
@@ -767,6 +769,7 @@ impl Plugin for ViewPlugin {
                     .chain()
                     .in_set(ViewSystems),
             );
+        layer::install(app);
         #[cfg(feature = "captions")]
         app.add_plugins(captions::CaptionsPlugin);
     }
@@ -822,6 +825,7 @@ fn answering_systems() -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system
     (apply_view_events, fail_unloadable_scenes)
         .chain()
         .in_set(InstanceSystems::Intake)
+        .before(vizij_face_layer::FaceLayerSystems)
 }
 
 /// What the front ends set on a face that is kept across its reloads, for
@@ -933,7 +937,15 @@ fn apply_view_events(
                     });
                 }
                 let slot = slots.take();
-                let asset_path = assets.push(&face_id, glb);
+                // Plain glTF remains a compatibility path; the face layer
+                // intentionally requires RobotData elements.
+                let rendered_by_layer = !meta.asset.elements.is_empty();
+                let mut glb = Some(glb);
+                let asset_path = if rendered_by_layer {
+                    String::new()
+                } else {
+                    assets.push(&face_id, glb.take().unwrap())
+                };
                 // The published frames are stamped in the loaded face's own
                 // frame, so they follow the face.
                 if let Some(config) = frame_config.as_mut() {
@@ -976,11 +988,22 @@ fn apply_view_events(
                         Transform::from_translation(slot_origin(slot)),
                         // In view once indexed ([`index_faces`]).
                         Visibility::Hidden,
-                        children![WorldAssetRoot(
-                            asset_server.load(FaceAssets::scene(&asset_path))
-                        )],
                     ))
                     .id();
+                if rendered_by_layer {
+                    layer::load(
+                        &mut commands,
+                        face,
+                        *told.serial,
+                        glb.take().unwrap(),
+                        &options,
+                    );
+                } else {
+                    commands.spawn((
+                        WorldAssetRoot(asset_server.load(FaceAssets::scene(&asset_path))),
+                        ChildOf(face),
+                    ));
+                }
                 *told.serial += 1;
                 commands.entity(camera).insert((
                     ViewOf(face),
@@ -1081,9 +1104,7 @@ fn take_down_spawned(
         if id != face_id {
             return true;
         }
-        commands.entity(*camera).despawn();
-        commands.entity(*entity).despawn();
-        assets.remove(asset_path);
+        layer::retire(commands, *entity, *camera, assets, asset_path);
         slots.release(*slot);
         false
     });
@@ -1432,9 +1453,13 @@ fn despawn_face(
     slots: &mut Slots,
     commands: &mut Commands,
 ) {
-    commands.entity(instance.camera).despawn();
-    commands.entity(entity).despawn();
-    assets.remove(&instance.asset_path);
+    layer::retire(
+        commands,
+        entity,
+        instance.camera,
+        assets,
+        &instance.asset_path,
+    );
     slots.release(face.slot);
 }
 
@@ -1518,6 +1543,7 @@ const OUTLINE: OutlineView = OutlineView {
     colour: Color::srgba(1.0, 16.0 / 255.0, 16.0 / 255.0, 0.9),
     width: 3.0,
     fill: 0.0,
+    samples: arora_visuals::outline::OutlineSamples::Full,
 };
 
 /// A face's camera: the fit over its framing, over its slot, drawing over
@@ -1702,12 +1728,15 @@ fn visible_extent(bounds: Vec2, fit: Fit, zoom: Vec2, width: f32, height: f32) -
 /// ready ([`drawn`]).
 #[allow(clippy::too_many_arguments)]
 fn index_faces(
-    mut faces: Query<(
-        Entity,
-        &mut EntityInstance,
-        &mut Face,
-        Option<&mut LoadReport>,
-    )>,
+    mut faces: Query<
+        (
+            Entity,
+            &mut EntityInstance,
+            &mut Face,
+            Option<&mut LoadReport>,
+        ),
+        Without<layer::LayerFace>,
+    >,
     options: Res<ViewOptions>,
     views: Res<FaceViews>,
     names: Query<&Name>,
@@ -2004,10 +2033,12 @@ fn primitive_mesh(shape: PrimitiveShape) -> Mesh {
     }
 }
 
+type CompatibilityFaceFilter = (Without<Superseded>, Without<layer::LayerFace>);
+
 /// Set the static features waiting for their face, once it is indexed.
 fn apply_statics(
     mut pending: ResMut<PendingStatics>,
-    mut faces: Query<(&EntityInstance, &mut Face), Without<Superseded>>,
+    mut faces: Query<(&EntityInstance, &mut Face), CompatibilityFaceFilter>,
     mut scene: SceneFeatures,
 ) {
     if pending.0.is_empty() {
@@ -2090,14 +2121,15 @@ fn contended(by_id: &HashMap<String, Vec<SceneBinding>>) -> HashSet<String> {
         .collect()
 }
 
-/// Applies each device's current pose (the HAL's actuation state) onto its
-/// face's scene: transforms, material surfaces, morph influences — except
+/// Applies the pose of a plain-glTF compatibility face. RobotData faces
+/// receive the same held-resolved values through the face layer's commands.
+/// Transforms, material surfaces and morph influences follow the device except
 /// what is held against the device ([`hold`]). A value the scene already
 /// shows is left alone, so an unchanged transform, morph weight or surface
 /// is not marked changed and what follows from it (transform propagation,
 /// the morph weights' upload) is not done again.
 fn apply_poses(
-    mut faces: Query<(&EntityInstance, &mut Face)>,
+    mut faces: Query<(&EntityInstance, &mut Face), Without<layer::LayerFace>>,
     holds: Res<Holds>,
     mut scene: SceneFeatures,
 ) {
