@@ -4,6 +4,18 @@ All notable changes to `vizij-arora-behavior`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [9.1.0] - 2026-12-31
+
+### Added
+
+- A playback scope tracks callers that share an utterance. Hosts can observe
+  when the last owner retires and release its remaining speech cues.
+
+### Fixed
+
+- Concurrent callers share one playhead. Stopping one caller keeps the
+  others active, and a new request can replay the same text after release.
+
 ## [9.0.1] - 2026-10-30
 
 ### Changed

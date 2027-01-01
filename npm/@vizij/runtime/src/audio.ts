@@ -103,6 +103,7 @@ export const play: Play = (bytes, marks) => {
   let polled = false;
 
   const stop = () => {
+    if (ended) return;
     ended = true;
     clearInterval(watchdog);
     if (source) {
@@ -152,7 +153,7 @@ export const play: Play = (bytes, marks) => {
       stop();
     });
 
-  return function playhead() {
+  function playhead() {
     const now = performance.now();
     if (polled) measure(now - lastPoll);
     polled = true;
@@ -161,5 +162,8 @@ export const play: Play = (bytes, marks) => {
     if (ended) return null;
     if (startedAt === null) return 0;
     return (ctx.currentTime - startedAt) * 1000;
-  };
+  }
+  // The paired provider can retire this source before starting its successor.
+  // Older providers still use the poll watchdog.
+  return Object.assign(playhead, { vizijStopPlayback: stop });
 };
