@@ -155,6 +155,10 @@ the browser module, attached to the `vizij-v<version>` GitHub release.
 
 ### Fixed
 
+- Faces with an active ROS4HRI gaze mapping accept the typed point and
+  coordinate frame together. A running eye program can still override the
+  mapped positions.
+
 - The first rendered frame uses the face's initial morph weights, including
   nonzero brow positions on Hugo.
 

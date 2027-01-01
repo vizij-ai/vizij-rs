@@ -407,7 +407,8 @@ unless `MODEL_FAMILY`, `HARDWARE_VERSION` or `SOFTWARE_VERSION` is set
 `--ros2` attaches [`arora-bridge-ros2`](https://github.com/semio-ai/arora-sdk/tree/main/crates/arora-bridge-ros2)
 with its ROS4HRI exposure preset:
 
-- the typed face topics — `/robot_face/{expression,look_at}` — routed onto the
+- the expression topic `/skill/set_expression` (`interaction_skills/SetExpression`)
+  and gaze topic `/robot_face/look_at` (`geometry_msgs/PointStamped`) routed onto the
   `ros4hri` profile's `standard/ros4hri/*` keys, and `/robot_face/speech`
   (`std_msgs/String`) publishing what the face is saying, empty at rest. An expression command
   naming an expression shows that expression alone at its arousal as the
@@ -450,6 +451,8 @@ rmw_zenohd`), reached through the same environment rmw_zenoh reads —
 `ZENOH_CONFIG_OVERRIDE='mode="client";connect/endpoints=["tcp/127.0.0.1:7447"]'`
 or a full `ZENOH_SESSION_CONFIG_URI`. The live ROS tests run under `ros2-dds`.
 
+[Choosing a client](../../docs/ros4hri.md#choosing-a-client) covers the optional build,
+previous publishers and typed expression examples.
 [ROS4HRI support](../../docs/ros4hri.md) documents the key contract, the
 per-channel behavior, how to drive a key from a ROS 2 shell, how to join a
 real graph over rmw_zenoh, and the skill's

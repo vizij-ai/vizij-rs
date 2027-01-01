@@ -468,6 +468,10 @@ fn supervise(
             &face.meta.bundle.neutral_stage_writes(),
             &rig_ranges(&face.meta.bundle),
         );
+        #[cfg(any(feature = "ros2-dds", feature = "ros2-zenoh"))]
+        if config.ros4hri && bridges.ros2.is_some() {
+            declare_ros_gaze(&store, &face.spec);
+        }
         // What the device says it is, the generation's face: the model its
         // Studio bridge reports, as arora's own run passes its HAL's.
         let description = tokio_rt.block_on(arora_hal::Hal::describe(&rig));
@@ -789,6 +793,66 @@ fn ros4hri_profile() -> arora_bridge_ros2::ExposureProfile {
     profile
 }
 
+/// The ROS 2 point endpoint writes both fields in one command. The general
+/// scalar input walk omits the vector, and the gaze graph reads only the
+/// point. Declare the pair only for an active topic and an unowned target.
+/// The bridge and look_at use three f32s for the mapping's authored vec3.
+#[cfg(any(feature = "ros2-dds", feature = "ros2-zenoh"))]
+fn declare_ros_gaze(store: &BlackboardStore, spec: &str) {
+    use arora_types::{
+        data::{DataStore, Key, KeyMeta},
+        value::{Type, Value},
+    };
+    use vizij_arora_host::ros4hri::{GAZE_FRAME_KEY, GAZE_TARGET_KEY};
+    use vizij_graph_core::types::NodeType;
+
+    let target = Key::from(GAZE_TARGET_KEY);
+    let frame = Key::from(GAZE_FRAME_KEY);
+    if store
+        .meta(&[target.clone(), frame.clone()])
+        .iter()
+        .any(Option::is_some)
+    {
+        return;
+    }
+    let Ok(graph) = vizij_arora_behavior::parse_spec(spec) else {
+        return;
+    };
+    let mut rest = None;
+    for node in graph.nodes {
+        let Some(path) = node.params.path else {
+            continue;
+        };
+        match (node.kind, path.to_string().as_str()) {
+            (NodeType::Output, GAZE_TARGET_KEY | GAZE_FRAME_KEY) => return,
+            (NodeType::Input, GAZE_TARGET_KEY) => {
+                let Some(point) = node
+                    .params
+                    .value
+                    .as_ref()
+                    .and_then(vizij_api_core::value::as_vec3)
+                else {
+                    return;
+                };
+                rest = Some(point);
+            }
+            _ => {}
+        }
+    }
+    let Some(point) = rest else { return };
+    let gaze = KeyMeta::new()
+        .editable()
+        .of_type(Type::ArrayF32)
+        .resting_at(Value::ArrayF32(point.to_vec()));
+    let frame_id = KeyMeta::new()
+        .editable()
+        .of_type(Type::String)
+        .resting_at(Value::String(String::new()));
+    if let Err(e) = store.set_meta([(target, gaze), (frame, frame_id)].into()) {
+        log::warn!("ROS4HRI gaze inputs unavailable: {e}");
+    }
+}
+
 /// The profile this device serves binds skills by name: each skill it binds
 /// is one this device declares, taking every parameter a goal field is
 /// routed to, and the gaze and speech skills are among them.
@@ -797,6 +861,55 @@ mod ros4hri_profile_tests {
     use arora_types::record::module::frozen::ExportKind;
     use uuid::Uuid;
     use vizij_arora_host::skills::{look_at, play_viseme, say};
+
+    #[test]
+    fn gaze_topic_declares_the_point_and_frame_with_their_transport_types() {
+        use arora_types::{
+            data::{DataStore, Key},
+            value::{Type, Value},
+        };
+        use vizij_arora_host::ros4hri::{GAZE_FRAME_KEY, GAZE_TARGET_KEY, MAPPING_JSON};
+        let store = super::BlackboardStore::new();
+        super::declare_ros_gaze(&store, MAPPING_JSON);
+        let meta = store.meta(&[Key::from(GAZE_TARGET_KEY), Key::from(GAZE_FRAME_KEY)]);
+        let target = meta[0].as_ref().unwrap();
+        assert!(target.editable);
+        assert_eq!(target.ty, Some(Type::ArrayF32));
+        assert_eq!(target.default, Some(Value::ArrayF32(vec![10., 0., 0.])));
+        let frame = meta[1].as_ref().unwrap();
+        assert!(frame.editable);
+        assert_eq!(frame.ty, Some(Type::String));
+        assert_eq!(frame.default, Some(Value::String(String::new())));
+    }
+
+    #[test]
+    fn gaze_topic_leaves_missing_malformed_and_owned_inputs_alone() {
+        use arora_types::data::{DataStore, Key, KeyMeta};
+        use vizij_arora_host::ros4hri::{GAZE_FRAME_KEY, GAZE_TARGET_KEY, MAPPING_JSON};
+        let keys = [Key::from(GAZE_TARGET_KEY), Key::from(GAZE_FRAME_KEY)];
+        let store = super::BlackboardStore::new();
+        for path in [GAZE_TARGET_KEY, GAZE_FRAME_KEY] {
+            let mut graph: serde_json::Value = serde_json::from_str(MAPPING_JSON).unwrap();
+            graph["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"id":"owner","type":"output","params":{"path":path}}));
+            super::declare_ros_gaze(&store, &graph.to_string());
+            assert_eq!(store.meta(&keys), [None, None]);
+        }
+        for spec in [
+            r#"{"nodes":[],"edges":[]}"#,
+            r#"{"nodes":[{"id":"bad","type":"input","params":{"path":"standard/ros4hri/gaze/target","value":0.0}}],"edges":[]}"#,
+        ] {
+            super::declare_ros_gaze(&store, spec);
+            assert_eq!(store.meta(&keys), [None, None]);
+        }
+        store
+            .set_meta([(keys[1].clone(), KeyMeta::new())].into())
+            .unwrap();
+        super::declare_ros_gaze(&store, MAPPING_JSON);
+        assert_eq!(store.meta(&keys), [None, Some(KeyMeta::new())]);
+    }
 
     /// The closed caption the profile takes lands on the keys the `ros4hri`
     /// profile declares for it — the ones the mapping relays to the face's
