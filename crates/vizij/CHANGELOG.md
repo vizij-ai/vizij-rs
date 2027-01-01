@@ -155,6 +155,9 @@ the browser module, attached to the `vizij-v<version>` GitHub release.
 
 ### Fixed
 
+- The first rendered frame uses the face's initial morph weights, including
+  nonzero brow positions on Hugo.
+
 - A per-axis rotation write (`rotation.r`, a per-axis rotation animatable)
   keeps the angles last written to its node, a pitch past ±90° included,
   for as long as the node holds the rotation they made, whether they were
