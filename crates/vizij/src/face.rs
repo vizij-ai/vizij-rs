@@ -2911,6 +2911,55 @@ mod animation_tests {
         arora
     }
 
+    /// A local loop needs no driver contact. It continues on the device
+    /// clock and still responds to pause, seek, resume and stop.
+    #[test]
+    fn a_local_animation_runs_unattended_and_keeps_transport_control() {
+        let mut arora = ramp_face();
+        step_for(&mut arora, 0.1);
+        play(&mut arora, "ramp");
+        step_for(&mut arora, 16.25);
+        let running = player(&mut arora, "ramp");
+        assert_eq!(running.state, "playing");
+        assert_eq!(running.time_ns, 250_000_000);
+        let id = AValue::U32(running.player);
+        call(
+            &mut arora,
+            ids::pause::FUNCTION,
+            vec![(ids::pause::PLAYER, id.clone())],
+        );
+        step_for(&mut arora, 0.1);
+        let paused = player(&mut arora, "ramp");
+        assert_eq!(paused.state, "paused");
+        step_for(&mut arora, 0.4);
+        assert_eq!(player(&mut arora, "ramp").time_ns, paused.time_ns);
+        call(
+            &mut arora,
+            ids::seek::FUNCTION,
+            vec![
+                (ids::seek::PLAYER, id.clone()),
+                (ids::seek::TIME_NS, AValue::U64(500_000_000)),
+            ],
+        );
+        step_for(&mut arora, 0.1);
+        assert_eq!(player(&mut arora, "ramp").time_ns, 500_000_000);
+        play(&mut arora, "ramp");
+        step_for(&mut arora, 0.25);
+        assert_eq!(player(&mut arora, "ramp").time_ns, 750_000_000);
+        let x = read(&arora, "rig/f/x").expect("the ramp moves the rig after resuming");
+        assert!((x - 0.75).abs() < 0.02, "expected 0.75, got {x}");
+        call(
+            &mut arora,
+            ids::stop::FUNCTION,
+            vec![(ids::stop::PLAYER, id)],
+        );
+        step_for(&mut arora, 0.1);
+        let stopped = player(&mut arora, "ramp");
+        assert_eq!(stopped.state, "stopped");
+        assert_eq!(stopped.time_ns, 0);
+        assert_eq!(player(&mut arora, "hold").state, "stopped");
+    }
+
     /// Each animation gets a player named after its id, holding one
     /// instance of it at weight 0, stopped at its start.
     #[test]

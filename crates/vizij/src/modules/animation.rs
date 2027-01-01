@@ -841,12 +841,44 @@ mod tests {
 
     #[test]
     fn every_declared_function_is_registered_and_described() {
-        let declared = function_modules();
-        assert_eq!(declared.len(), 31);
-        let module = host_module();
-        let described: Vec<Uuid> = module.descriptions().iter().map(|d| d.id).collect();
-        for function in declared.keys() {
-            assert!(described.contains(function), "{function} is described");
+        let routes = function_modules();
+        let methods = device().describe_methods(None);
+        let module = Uuid::from_u128(0x76697a69_6a00_0000_0d00_000000000000);
+        assert_eq!(ids::MODULE, module);
+        let mut described = HashMap::new();
+        for method in methods.iter().filter(|m| m.module_id == module) {
+            assert!(
+                described.insert(method.id, method).is_none(),
+                "duplicate {}",
+                method.name
+            );
+        }
+
+        // The guest declaration and the host registration are independent.
+        for export in animation::Module::exports() {
+            assert_eq!(routes.get(&export.id), Some(&module), "{}", export.name);
+            let method = described
+                .get(&export.id)
+                .unwrap_or_else(|| panic!("missing {}", export.name));
+            assert_eq!(method.name, export.name);
+            assert_eq!(method.function, export.signature, "{}", export.name);
+        }
+
+        // Freeze the published arora-animation-module 2.0.0 surface, including
+        // parameter ids, ordering and result types. Later exports are welcome.
+        let legacy: HashMap<String, (Uuid, serde_json::Value)> =
+            serde_json::from_str(include_str!("animation-v2.json")).unwrap();
+        for (name, (id, signature)) in legacy {
+            assert_eq!(routes.get(&id), Some(&module), "{name}");
+            let method = described
+                .get(&id)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(method.name, name);
+            assert_eq!(
+                serde_json::to_value(&method.function).unwrap(),
+                signature,
+                "{name}"
+            );
         }
     }
 }
