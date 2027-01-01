@@ -473,13 +473,19 @@ pub fn load(
     modules: Option<js_sys::Array>,
 ) -> Result<VizijRuntime, JsValue> {
     let (mut config, stage_neutral) = parse_face_config(options_json.as_deref())?;
-    config.speech = play.map(|play| {
+    let playback = play
+        .as_ref()
+        .map(|_| vizij_arora_behavior::speech::PlaybackScope::default());
+    config.speech = play.zip(playback.clone()).map(|(play, scope)| {
         let api_base = speech_api_url(options_json.as_deref());
         let provider: face::SpeechProvider = std::rc::Rc::new(move || {
-            vizij_arora_tts::host_module(vizij_arora_tts::Config {
-                api_base: api_base.clone(),
-                play: play.clone(),
-            })
+            vizij_arora_tts::host_module_with_scope(
+                vizij_arora_tts::Config {
+                    api_base: api_base.clone(),
+                    play: play.clone(),
+                },
+                scope.clone(),
+            )
         });
         provider
     });
@@ -499,13 +505,14 @@ pub fn load(
     );
     let speech = config.speech.as_ref().map(|build| build());
     let guests = parse_modules(modules)?;
-    let (builder, holds) = face::builder_with_guests(
+    let (builder, holds) = face::builder_with_playback(
         &spec,
         rig.clone(),
         store.clone(),
         &meta.bundle.skills,
         speech,
         guests,
+        playback,
     )
     .ok_or_else(|| JsValue::from_str("the composed graph does not encode (see the console)"))?;
     let mut arora = builder

@@ -86,6 +86,37 @@ impl BlackboardStore {
         }
     }
 
+    /// Apply replacements only to entries that still share the anchor's
+    /// last write. Compare and write under one lock, including for same-value
+    /// writes from another owner. Missing anchors and unsets are ignored.
+    pub fn replace_same_write(
+        &self,
+        anchor: &Key,
+        mut change: StateChange,
+    ) -> Result<(), DataError> {
+        {
+            let mut board = self.inner.blackboard.write().unwrap();
+            let Some(epoch) = board.get(&anchor.path).map(|entry| entry.epoch) else {
+                return Ok(());
+            };
+            change.set.retain(|key, _| {
+                board
+                    .get(&key.path)
+                    .is_some_and(|entry| entry.epoch == epoch)
+            });
+            if change.set.is_empty() {
+                return Ok(());
+            }
+            change.unset.clear();
+            let next = self.inner.next_epoch();
+            for (key, value) in &change.set {
+                apply_one(&mut board, key, value, next)?;
+            }
+        }
+        self.inner.notify(change);
+        Ok(())
+    }
+
     /// Read-only access to the underlying Vizij `Blackboard` (for Vizij-side
     /// consumers that want the richer entries, not just the value view).
     pub fn with_blackboard<R>(&self, f: impl FnOnce(&Blackboard) -> R) -> R {
