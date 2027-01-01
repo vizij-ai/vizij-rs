@@ -141,6 +141,70 @@ fn a_face_composed_from_bytes_renders_the_devices_pose() {
     );
 }
 
+/// Hugo has nonzero brow morphs at rest. Moving a mesh for the first
+/// time must not change the neutral expression it returns to.
+#[test]
+#[ignore = "renders on a GPU/lavapipe; run with VIZIJ_FIXTURES set"]
+fn a_faces_initial_morphs_survive_reextracting_its_meshes() {
+    const WIDTH: u32 = 520;
+    const HEIGHT: u32 = 340;
+    use bevy::mesh::morph::MeshMorphWeights;
+    let Some(fixtures) = std::env::var_os("VIZIJ_FIXTURES").map(PathBuf::from) else {
+        eprintln!("VIZIJ_FIXTURES unset — skipping the initial morph test");
+        return;
+    };
+    let glb = std::fs::read(fixtures.join("Hugo_Current_Extended.glb")).expect("read Hugo");
+    let config = FaceConfig {
+        wanted: ["rig", "pose-driver", "pose", "standard-adaptation"]
+            .map(String::from)
+            .to_vec(),
+        program: ProgramSelect::None,
+        stage_neutral: true,
+        ros4hri: false,
+        #[cfg(feature = "studio")]
+        studio: false,
+        speech: None,
+        frame_rate: None,
+    };
+    let device = start(&glb, config, BridgeConfig::default(), Mode::Quiet).expect("start");
+    let mut app = App::new();
+    FaceAssets::register(&mut app);
+    app.add_plugins(SnapshotPlugin {
+        width: WIDTH,
+        height: HEIGHT,
+    })
+    .insert_resource(ViewEvents(std::sync::Mutex::new(device.events)))
+    .insert_resource(ViewOptions {
+        background: Color::BLACK,
+        fit: view::Fit::Contain,
+        zoom: Vec2::ONE,
+        ambient: std::f32::consts::FRAC_PI_2,
+        unlit: false,
+    })
+    .add_plugins(ViewPlugin);
+    let rest = capture(&mut app, WIDTH, HEIGHT, 20, view::all_faces_ready).expect("first rest");
+    // Request the extraction that a transform change triggers without
+    // changing a single pose or geometry value.
+    let world = app.world_mut();
+    let mut meshes = world.query_filtered::<&mut GlobalTransform, With<MeshMorphWeights>>();
+    assert!(meshes.iter(world).next().is_some(), "Hugo has morph meshes");
+    for mut transform in meshes.iter_mut(world) {
+        transform.set_changed();
+    }
+    let again = capture(&mut app, WIDTH, HEIGHT, 20, view::all_faces_ready).expect("second rest");
+    let changed = rest
+        .pixels()
+        .zip(again.pixels())
+        .filter(|(a, b)| {
+            a.0[..3]
+                .iter()
+                .zip(&b.0[..3])
+                .any(|(x, y)| x.abs_diff(*y) > 16)
+        })
+        .count();
+    assert_eq!(changed, 0, "the neutral face changed on re-extraction");
+}
+
 /// A face exported from Semio Studio: RobotData features per axis, on an
 /// unnamed node, with a `phong` material, and no `rootBounds`. Its axes move
 /// the node one component at a time, a compound animatable split per axis

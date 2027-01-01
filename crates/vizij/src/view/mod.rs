@@ -90,7 +90,7 @@ use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::ecs::system::SystemParam;
 use bevy::gltf::GltfAssetLabel;
 use bevy::math::Vec3A;
-use bevy::mesh::morph::MorphWeights;
+use bevy::mesh::morph::{MeshMorphWeights, MorphWeights};
 use bevy::prelude::*;
 use bevy::render::render_resource::BlendState;
 use vizij_api_core::value::{as_bool, as_float, as_vec3, as_vector};
@@ -712,7 +712,7 @@ impl Plugin for ViewPlugin {
             .register_type::<bevy::camera::primitives::Aabb>()
             .register_type::<Mesh3d>()
             .register_type::<MorphWeights>()
-            .register_type::<bevy::mesh::morph::MeshMorphWeights>()
+            .register_type::<MeshMorphWeights>()
             .register_type::<bevy::gltf::GltfSceneName>()
             .register_type::<bevy::gltf::GltfMeshName>()
             .register_type::<bevy::gltf::GltfMaterialName>()
@@ -1179,10 +1179,22 @@ fn fail_unloadable_scenes(
 fn report_ready(
     mut ready: MessageReader<drawn::InstanceReady>,
     faces: Query<(), (With<LoadReport>, Without<Superseded>)>,
+    children: Query<&Children>,
+    mut morphed: Query<&mut GlobalTransform, With<MeshMorphWeights>>,
     mut told: MessageWriter<FaceEvent>,
 ) {
     for ready in ready.read() {
         if faces.contains(ready.instance) {
+            // Bevy's GPU mesh input may have been extracted before the
+            // morph descriptor was available. Refresh just this face's
+            // morph primitives once, before the warmed camera is shown.
+            // Otherwise their initial weights can stay invisible until
+            // an animation first moves the mesh.
+            for child in children.iter_descendants(ready.instance) {
+                if let Ok(mut transform) = morphed.get_mut(child) {
+                    transform.set_changed();
+                }
+            }
             told.write(FaceEvent::Ready {
                 face_id: ready.id.clone(),
                 drawn: ready.drawn,
