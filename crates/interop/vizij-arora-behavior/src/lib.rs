@@ -69,6 +69,7 @@ struct GraphRun {
     /// run behind. Empty for a run spawned through the interpreter module,
     /// whose spawner reads the terminal status off its key.
     owned_keys: Vec<Key>,
+    speech: Option<(String, std::sync::Arc<()>)>,
 }
 
 /// The name of the graph's root: the `layers` that runs the main behavior,
@@ -103,6 +104,7 @@ pub struct TaskFragment {
     /// spawning halts every live run of the same function first, so the
     /// newest run is the only one writing (a viseme player's lips).
     exclusive: bool,
+    speech_prefix: Option<String>,
     /// The function the fragment implements, named and signed, when no
     /// module implements it: the interpreter describes it, and the device
     /// lists it under the interpreter module.
@@ -123,6 +125,7 @@ impl TaskFragment {
             spec,
             parameters,
             exclusive: false,
+            speech_prefix: None,
             description: None,
         })
     }
@@ -213,6 +216,10 @@ pub struct ProcessingGraph {
     pending_halts: Vec<TaskId>,
     /// The store keys the graph leaves out of its writes ([`KeyHolds`]).
     held: HashSet<Key>,
+    speech_release: Option<Box<speech::ReleaseFn>>,
+    playback: Option<speech::PlaybackScope>,
+    // Dynamic (e.g. animation) outputs cannot be identified from the spec.
+    last_keyed: Vec<Key>,
     /// Where [`KeyHolds`] handles send their holds and releases: the sending
     /// end each handle clones.
     hold_sender: crossbeam_channel::Sender<HoldEdit>,
@@ -377,6 +384,9 @@ impl ProcessingGraph {
             fragments: HashMap::new(),
             pending_halts: Vec::new(),
             held: HashSet::new(),
+            speech_release: None,
+            playback: None,
+            last_keyed: Vec::new(),
             hold_sender,
             hold_edits,
         };
@@ -407,6 +417,53 @@ impl ProcessingGraph {
                 HoldEdit::Release(None) => self.held.clear(),
             }
         }
+    }
+
+    /// Bind only to the provider of this graph. A competing or custom
+    /// speech node keeps the provider's existing shared-content behavior.
+    pub fn set_playback_scope(&mut self, scope: speech::PlaybackScope) {
+        self.playback = Some(scope);
+    }
+
+    // The provider receives content, not task IDs. We can account for all
+    // callers only when every say node belongs to a built-in task.
+    fn speech_owners(&self) -> Option<Vec<std::sync::Weak<()>>> {
+        let mut tasks = self
+            .runs
+            .iter()
+            .filter_map(|(&id, run)| {
+                Some((
+                    format!("{}/", run_node_prefix(id)),
+                    std::sync::Arc::downgrade(&run.speech.as_ref()?.1),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let mut owners = Vec::new();
+        for call in self
+            .spec
+            .nodes
+            .iter()
+            .filter(|node| node.params.function == Some(speech::say::ids::say::FUNCTION))
+        {
+            let index = tasks
+                .iter()
+                .position(|(prefix, _)| call.id.starts_with(prefix))?;
+            owners.push(tasks.swap_remove(index).1);
+        }
+        tasks.is_empty().then_some(owners)
+    }
+
+    /// Register a store operation that updates only keys still written
+    /// in the same batch as the run status. Without this guarantee a halt
+    /// keeps ordinary hold semantics to protect newer client writes.
+    pub fn set_speech_release(
+        &mut self,
+        release: impl Fn(&Key, StateChange) -> Result<(), arora_types::data::DataError>
+            + Send
+            + Sync
+            + 'static,
+    ) {
+        self.speech_release = Some(Box::new(release));
     }
 
     /// Write `change` to `store`, less the keys the graph holds.
@@ -557,6 +614,11 @@ impl ProcessingGraph {
                 function,
                 status_key,
                 owned_keys,
+                speech: self
+                    .fragments
+                    .get(&function)
+                    .and_then(|fragment| fragment.speech_prefix.clone())
+                    .map(|rig| (rig, std::sync::Arc::new(()))),
             },
         );
         self.run_order.push(task);
@@ -697,6 +759,21 @@ impl ProcessingGraph {
             let Some(run) = self.runs.remove(&task) else {
                 continue;
             };
+            if let (Some((rig, _)), Some(release)) = (&run.speech, &self.speech_release) {
+                // Only use the last evaluated graph as evidence of ownership.
+                if !self.dirty
+                    && self.loaded.is_some_and(|(v, _)| v == self.spec.version)
+                    && !self.held.contains(&run.status_key)
+                {
+                    let mut change = speech::release(rig, task, &self.spec);
+                    change.set.retain(|key, _| {
+                        !self.held.contains(key) && !self.last_keyed.contains(key)
+                    });
+                    release(&run.status_key, change).map_err(|e| BehaviorError {
+                        message: e.to_string(),
+                    })?;
+                }
+            }
             if run.owned_keys.is_empty() {
                 // The run's lifecycle, written whatever holds its key.
                 let mut change = StateChange::new();
@@ -869,15 +946,26 @@ impl ProcessingGraph {
                 .load_with_functions(&self.spec, functions)
                 .map_err(|message| BehaviorError { message })?;
             self.loaded = Some(loaded);
+            // Resolve calls only on graph changes, never on every animation frame.
+            if let Some(scope) = &self.playback {
+                scope.refresh(self.speech_owners());
+            }
         }
-        self.rt
-            .evaluate_with(call_bridge)
-            .map_err(|message| BehaviorError { message })?;
+        if let Some(scope) = &self.playback {
+            scope.begin();
+        }
+        let result = self.rt.evaluate_with(call_bridge);
+        if let Some(scope) = &self.playback {
+            scope.finish(result.is_ok());
+        }
+        result.map_err(|message| BehaviorError { message })?;
 
         // Write the graph's outputs back to the store, but for the keys it
         // holds.
         let writes = std::mem::take(&mut self.rt.writes).into_vec();
-        self.write(store, store_change(store, writes))?;
+        let (change, keyed) = store_change(store, writes);
+        self.write(store, change)?;
+        self.last_keyed = keyed;
 
         // The runs the graph's spawn nodes requested, started now that the
         // evaluation is over. The graph keeps no handle, so the runs are its
@@ -922,7 +1010,7 @@ impl ProcessingGraph {
 /// read once for every such record in the tick. Arora checks a declared type
 /// on the writes that come from outside the device only; this holds the
 /// records to it too, so a reader of a key they write reads the key's type.
-fn store_change(store: &dyn DataStore, writes: Vec<WriteOp>) -> StateChange {
+fn store_change(store: &dyn DataStore, writes: Vec<WriteOp>) -> (StateChange, Vec<Key>) {
     let keys: Vec<Key> = writes
         .iter()
         .map(|op| Key::new(op.path.to_string()))
@@ -951,7 +1039,7 @@ fn store_change(store: &dyn DataStore, writes: Vec<WriteOp>) -> StateChange {
             change.set.insert(key, Some(value));
         }
     }
-    change
+    (change, keyed)
 }
 
 /// A number, as an integer or a float.
@@ -1952,7 +2040,8 @@ mod tests {
             .write(StateChange::set("anim/u8", Value::U8(7)))
             .unwrap();
         let record = |key: &str| WriteOp::new(TypedPath::parse(key).unwrap(), Value::F64(f64::NAN));
-        let change = store_change(&store, vec![record("anim/u8"), record("anim/f32")]);
+        let (change, keyed) = store_change(&store, vec![record("anim/u8"), record("anim/f32")]);
+        assert_eq!(keyed, [Key::from("anim/u8"), Key::from("anim/f32")]);
         assert!(!change.set.contains_key(&Key::from("anim/u8")));
         store.write(change).unwrap();
         let read = |key: &str| store.read(&[Key::from(key)]).into_iter().next().flatten();
@@ -2014,6 +2103,181 @@ mod tests {
             .into_iter()
             .next()
             .flatten()
+    }
+
+    #[test]
+    fn halting_say_releases_its_text_and_lips() {
+        halt_say_case(false, false);
+    }
+
+    #[test]
+    fn halting_say_respects_held_and_replaced_values() {
+        halt_say_case(true, false);
+    }
+
+    #[test]
+    fn immediate_halt_keeps_existing_lips() {
+        halt_say_case(false, true);
+    }
+
+    fn halt_say_case(protected: bool, immediate: bool) {
+        use crate::speech::say::ids::say as ids;
+
+        fn field(id: Uuid, text: &str) -> StructureField {
+            StructureField {
+                id,
+                value: Box::new(Value::String(text.to_string())),
+            }
+        }
+
+        struct Speaker;
+        impl CallBridge for Speaker {
+            fn arora_call(&mut self, call: Call) -> Result<CallResult, CallError> {
+                assert_eq!(call.id, ids::FUNCTION);
+                Ok(CallResult {
+                    ret: task::running(),
+                    mutated: vec![field(ids::VISEME, "aa"), field(ids::SPEECH, "Ah")],
+                })
+            }
+            fn arora_register_callable(&mut self, _: Rc<dyn Callable>) -> CallableId {
+                unreachable!()
+            }
+            fn arora_unregister_callable(&mut self, _: &CallableId) {
+                unreachable!()
+            }
+            fn arora_call_indirect(&mut self, _: &CallableId) -> Result<Value, CallError> {
+                unreachable!()
+            }
+        }
+
+        let store = vizij_arora_store::BlackboardStore::new();
+        store
+            .write(StateChange::set("arora/dt", Value::U64(16_000_000)))
+            .unwrap();
+        store
+            .write(StateChange::set("sensor/x", float(0.75)))
+            .unwrap();
+        let mut graph = ProcessingGraph::from_spec(passthrough("sensor/x", "actuator/y")).unwrap();
+        let copy = store.clone();
+        graph.set_speech_release(move |key, change| copy.replace_same_write(key, change));
+        let provider = Uuid::from_u128(1234);
+        graph.set_function_modules(HashMap::from([(ids::FUNCTION, provider)]));
+        graph.set_task_fragment(ids::FUNCTION, speech::say_fragment("rig/quori/"));
+        let call = Call {
+            module_id: Some(provider),
+            id: ids::FUNCTION,
+            args: vec![field(ids::TEXT, "Ah"), field(ids::VOICE, "Ruth")],
+        };
+        let scope = speech::PlaybackScope::default();
+        graph.set_playback_scope(scope.clone());
+        let handle = graph.spawn(call, RunPolicy::Concurrent).unwrap();
+        let read = |name: &str| {
+            store
+                .read(&[Key::from(format!("rig/quori/standard/vizij/{name}"))])
+                .pop()
+                .flatten()
+        };
+        if immediate {
+            store
+                .write(StateChange::set(
+                    "rig/quori/standard/vizij/viseme",
+                    Value::String("oh".into()),
+                ))
+                .unwrap();
+            graph.halt(handle.id).unwrap();
+            graph.tick_store(&store, &mut NoopBridge, 0.016).unwrap();
+            assert_eq!(read("viseme"), Some(Value::String("oh".into())));
+            return;
+        }
+        for _ in 0..16 {
+            graph.tick_store(&store, &mut Speaker, 0.016).unwrap();
+        }
+        let owner = graph
+            .speech_owners()
+            .unwrap()
+            .pop()
+            .expect("one built-in task");
+        assert!(owner.upgrade().is_some());
+        assert!(scope.claim(1).is_none(), "scope leaked beyond evaluation");
+        assert_eq!(read("speech"), Some(Value::String("Ah".into())));
+        assert!(matches!(read("viseme/aa"),Some(Value::F32(x)) if x > 0.95));
+        if protected {
+            store
+                .write(StateChange::set(
+                    "rig/quori/standard/vizij/viseme",
+                    Value::String("aa".into()),
+                ))
+                .unwrap();
+            graph
+                .key_holds()
+                .hold([Key::from("rig/quori/standard/vizij/viseme/aa")]);
+            store
+                .write(StateChange::set(
+                    "rig/quori/standard/vizij/speech",
+                    Value::String("Next".into()),
+                ))
+                .unwrap();
+        }
+        graph.halt(handle.id).unwrap();
+        graph.halt(handle.id).unwrap();
+        for _ in 0..48 {
+            graph.tick_store(&store, &mut NoopBridge, 0.016).unwrap();
+        }
+        assert!(owner.upgrade().is_none(), "halt kept task alive");
+        assert!(graph.speech_owners().unwrap().is_empty());
+        assert_eq!(
+            store
+                .read(std::slice::from_ref(&handle.status))
+                .pop()
+                .flatten(),
+            Some(task::failure())
+        );
+        if protected {
+            assert_eq!(read("viseme"), Some(Value::String("aa".into())));
+            assert_eq!(read("speech"), Some(Value::String("Next".into())));
+            assert!(matches!(read("viseme/aa"),Some(Value::F32(x)) if x > 0.95));
+            return;
+        }
+        assert_eq!(read("speech"), Some(Value::String(String::new())));
+        assert_eq!(read("viseme"), Some(Value::String("sil".into())));
+        assert!(matches!(read("viseme/aa"),Some(Value::F32(x)) if x < 0.02));
+        store
+            .write(StateChange::set(
+                "rig/quori/standard/vizij/viseme",
+                Value::String("oh".into()),
+            ))
+            .unwrap();
+        graph.halt(handle.id).unwrap();
+        graph.tick_store(&store, &mut NoopBridge, 0.016).unwrap();
+        assert_eq!(read("viseme"), Some(Value::String("oh".into())));
+    }
+
+    #[test]
+    fn speech_halt_leaves_shared_outputs_to_the_other_fragment() {
+        use crate::speech::say::ids::say as ids;
+        let store = SimpleDataStore::new();
+        let mut graph = ProcessingGraph::from_spec(passthrough("sensor/x", "actuator/y")).unwrap();
+        graph.set_task_fragment(ids::FUNCTION, speech::say_fragment("rig/f/"));
+        let call = Call {
+            module_id: Some(Uuid::from_u128(1234)),
+            id: ids::FUNCTION,
+            args: vec![StructureField {
+                id: ids::TEXT,
+                value: Box::new(Value::String("Ah".into())),
+            }],
+        };
+        let first = graph.spawn(call.clone(), RunPolicy::Concurrent).unwrap();
+        let second = graph.spawn(call, RunPolicy::Concurrent).unwrap();
+        let key = Key::from("rig/f/standard/vizij/speech");
+        let change = StateChange::set(key.path.as_str(), Value::String("Ah".into()));
+        assert!(speech::release("rig/f/", first.id, &graph.spec)
+            .set
+            .is_empty());
+        store.write(change).unwrap();
+        graph.halt(first.id).unwrap();
+        graph.process_halts(&store).unwrap();
+        assert_eq!(read_key(&store, &key), Some(Value::String("Ah".into())));
+        assert!(graph.runs.contains_key(&second.id));
     }
 
     /// A fragment that keeps running and writes `value` to `shared/x`.

@@ -540,6 +540,19 @@ pub fn builder_with_guests(
     speech: Option<arora::HostModule>,
     guests: Vec<GuestModule>,
 ) -> Option<(arora::AroraBuilder, KeyHolds)> {
+    builder_with_playback(spec, rig, store, embedded_skills, speech, guests, None)
+}
+
+pub(crate) fn builder_with_playback(
+    spec: &str,
+    rig: RigHal,
+    store: BlackboardStore,
+    embedded_skills: &[(String, serde_json::Value)],
+    speech: Option<arora::HostModule>,
+    guests: Vec<GuestModule>,
+    playback: Option<speech::PlaybackScope>,
+) -> Option<(arora::AroraBuilder, KeyHolds)> {
+    let speech_store = store.clone();
     let rig_prefix = rig_prefix_of(spec);
     // Studio's targets land in both of their forms (`studio::TargetForms`).
     #[cfg(feature = "studio")]
@@ -597,6 +610,10 @@ pub fn builder_with_guests(
         speech::say::ids::say::FUNCTION,
         speech::say_fragment_from(embedded_skills, &rig_prefix),
     );
+    if let Some(scope) = playback {
+        graph.set_playback_scope(scope);
+    }
+    graph.set_speech_release(move |anchor, change| speech_store.replace_same_write(anchor, change));
     let holds = graph.key_holds();
     let builder = arora::Arora::builder()
         .with_hal(Box::new(rig))
@@ -3609,7 +3626,7 @@ mod animation_tests {
         let at_a_zero_dt_step = |arora: &mut arora::Arora, call: Call| {
             use arora::Caller;
             let caller = arora.caller();
-            let mut reply = Box::pin(async move { caller.call(call).await });
+            let mut reply = std::pin::pin!(async move { caller.call(call).await });
             let mut cx = Context::from_waker(std::task::Waker::noop());
             assert!(
                 reply.as_mut().poll(&mut cx).is_pending(),
