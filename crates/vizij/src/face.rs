@@ -3626,7 +3626,7 @@ mod animation_tests {
         let at_a_zero_dt_step = |arora: &mut arora::Arora, call: Call| {
             use arora::Caller;
             let caller = arora.caller();
-            let mut reply = Box::pin(async move { caller.call(call).await });
+            let mut reply = std::pin::pin!(async move { caller.call(call).await });
             let mut cx = Context::from_waker(std::task::Waker::noop());
             assert!(
                 reply.as_mut().poll(&mut cx).is_pending(),
