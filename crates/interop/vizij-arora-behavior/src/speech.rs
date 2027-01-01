@@ -277,7 +277,7 @@ mod tests {
         let player = Arc::new(Player::default());
         let waker = player.clone().into();
         let mut context = Context::from_waker(&waker);
-        let mut wait = Box::pin(super::PlaybackOwner::retired(Arc::downgrade(&slot)));
+        let mut wait = std::pin::pin!(super::PlaybackOwner::retired(Arc::downgrade(&slot)));
         for _ in 0..2 {
             assert!(wait.as_mut().poll(&mut context).is_pending());
         }
