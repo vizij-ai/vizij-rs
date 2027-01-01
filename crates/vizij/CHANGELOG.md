@@ -155,6 +155,9 @@ the browser module, attached to the `vizij-v<version>` GitHub release.
 
 ### Fixed
 
+- Stopping speech or replacing a face retires its pending native audio.
+  A caller that still owns the same utterance can finish speaking.
+
 - Faces with an active ROS4HRI gaze mapping accept the typed point and
   coordinate frame together. A running eye program can still override the
   mapped positions.

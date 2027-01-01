@@ -152,17 +152,14 @@ pub fn host_module_with_synth(config: Config, synth: Option<Synth>) -> HostModul
 
 use vizij_arora_behavior::speech::PlaybackScope;
 
-/// Use a scope unique to the browser face that owns this module.
-#[cfg(target_arch = "wasm32")]
+/// Use a scope unique to the device that owns this module.
 pub fn host_module_with_scope(config: Config, scope: PlaybackScope) -> HostModule {
     module(config, None, Some(scope))
 }
 
 fn module(config: Config, synth: Option<Synth>, _scope: Option<PlaybackScope>) -> HostModule {
     let provider = Provider {
-        #[cfg(target_arch = "wasm32")]
         scope: _scope,
-        #[cfg(target_arch = "wasm32")]
         samples: Default::default(),
         config,
         synth,
@@ -176,9 +173,7 @@ fn module(config: Config, synth: Option<Synth>, _scope: Option<PlaybackScope>) -
 /// because the ABI hands `say` no per-run id (distinct `(text, voice)`
 /// never collide; the same one twice shares a run).
 struct Provider {
-    #[cfg(target_arch = "wasm32")]
     scope: Option<PlaybackScope>,
-    #[cfg(target_arch = "wasm32")]
     samples: (u64, HashMap<u64, Observed>),
     config: Config,
     synth: Option<Synth>,
@@ -216,7 +211,6 @@ impl Say for Provider {
         let key = utterance_key(&text, &voice);
         // One provider slot per utterance. Once a caller consumes its final
         // sample, another caller in this same tick must not restart it.
-        #[cfg(target_arch = "wasm32")]
         let observed = if let Some(tick) = self.scope.as_ref().and_then(PlaybackScope::shared_tick)
         {
             if self.samples.0 != tick {
@@ -233,8 +227,6 @@ impl Say for Provider {
         } else {
             self.sample(key, &text, voice)
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        let observed = self.sample(key, &text, voice);
         match observed {
             Observed::Running {
                 viseme: current,
@@ -280,9 +272,13 @@ impl Provider {
                 ticks.sharing_interval(),
             )
         });
-        #[cfg(target_arch = "wasm32")]
         if let Some(scope) = &self.scope {
+            #[cfg(target_arch = "wasm32")]
             run.observe(scope.claim(key));
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                *platform::pulse(run).owner.lock().unwrap() = scope.claim(key);
+            }
         }
         platform::pulse(run).beat();
         let sample = platform::poll(run);
@@ -299,6 +295,10 @@ impl Provider {
 /// ticker.
 #[derive(Clone)]
 pub struct Pulse {
+    /// Scope ownership makes Stop visible before the idle timeout and
+    /// prevents rapid replay from reviving an abandoned native playhead.
+    #[cfg(not(target_arch = "wasm32"))]
+    owner: Arc<Mutex<Option<std::sync::Weak<vizij_arora_behavior::speech::PlaybackOwner>>>>,
     last: Arc<Mutex<f64>>,
     /// The tick interval in milliseconds: the widest recent gap, forgetting
     /// a one-off hiccup over the ticks that follow. Shared between the
@@ -317,6 +317,8 @@ impl Pulse {
     /// A pulse beating now, no interval seen yet.
     pub fn new() -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            owner: Default::default(),
             last: Arc::new(Mutex::new(now_ms())),
             interval: Arc::new(Mutex::new(0.0)),
         }
@@ -326,6 +328,8 @@ impl Pulse {
     /// from here on: the pulse of a run under the same ticker.
     pub fn sharing_interval(&self) -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            owner: Default::default(),
             last: Arc::new(Mutex::new(now_ms())),
             interval: self.interval.clone(),
         }
@@ -376,8 +380,18 @@ impl Pulse {
     }
 }
 
-/// Whether a pulse has gone quiet for longer than its halt bound.
+/// Whether a pulse lost its owner or was quiet for longer than its halt bound.
 pub fn is_halted(pulse: &Pulse) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if pulse
+        .owner
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|owner| owner.strong_count() == 0)
+    {
+        return true;
+    }
     pulse.since() > pulse.halt_bound()
 }
 
@@ -708,6 +722,11 @@ pub mod platform {
                     return Status::Failure;
                 }
             };
+            // A run can retire while the audio device opens or the decoder initializes.
+            // Recheck immediately before committing any samples to the hardware.
+            if is_halted(&pulse) {
+                return Status::Failure;
+            }
             player.append(source);
             let cues = cues(&marks);
             playing.store(true, Ordering::Relaxed);
@@ -1000,6 +1019,8 @@ mod tests {
     /// an explicit time, so the arithmetic is tested and not the scheduler.
     fn pulse_at(last: f64) -> Pulse {
         Pulse {
+            #[cfg(not(target_arch = "wasm32"))]
+            owner: Default::default(),
             last: Arc::new(Mutex::new(last)),
             interval: Arc::new(Mutex::new(0.0)),
         }

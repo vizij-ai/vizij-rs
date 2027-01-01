@@ -13,6 +13,8 @@ All notable changes to `vizij-arora-tts`. The format follows
 
 ### Fixed
 
+- Native playback checks cancellation again before queuing audio.
+
 - Scoped playback checks ownership while waiting for speech so a cancelled
   request can retire without disturbing another caller.
 

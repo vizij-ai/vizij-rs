@@ -241,7 +241,10 @@ fn main() -> Result<()> {
         ros4hri: !cli.no_ros4hri,
         #[cfg(feature = "studio")]
         studio: cli.studio.connects(),
-        speech: Some(speech_provider()),
+        #[cfg(feature = "tts-piper")]
+        speech: Some(std::sync::Arc::new(vizij::modules::tts_piper::host_module)),
+        #[cfg(not(feature = "tts-piper"))]
+        speech: None,
         frame_rate,
     };
     let bridges = BridgeConfig {
@@ -272,7 +275,14 @@ fn main() -> Result<()> {
         })?,
     };
     let glb = read_face(&source)?;
-    let dev = native::start(&glb, config, bridges, mode)?;
+    #[cfg(feature = "tts-piper")]
+    let tts = None;
+    #[cfg(not(feature = "tts-piper"))]
+    let tts = Some(vizij_arora_tts::Config {
+        api_base: std::env::var("API_URL")
+            .unwrap_or_else(|_| vizij_arora_tts::DEFAULT_API_BASE.to_string()),
+    });
+    let dev = native::start_with_tts(&glb, config, bridges, mode, tts)?;
     remember_face(&source);
     println!(
         "vizij: {source} — {} elements, {} animatables, {} bundle graphs",
@@ -393,25 +403,6 @@ fn list_displays() -> Result<()> {
     }
     winit::event_loop::EventLoop::new()?.run_app(&mut Lister)?;
     Ok(())
-}
-
-/// This build's speech provider: the local Piper module under `tts-piper`,
-/// the cloud provider otherwise, at the deployment `API_URL` names or the
-/// default one.
-#[cfg(not(feature = "tts-piper"))]
-fn speech_provider() -> face::SpeechProvider {
-    let api_base =
-        std::env::var("API_URL").unwrap_or_else(|_| vizij_arora_tts::DEFAULT_API_BASE.to_string());
-    std::sync::Arc::new(move || {
-        vizij_arora_tts::host_module(vizij_arora_tts::Config {
-            api_base: api_base.clone(),
-        })
-    })
-}
-
-#[cfg(feature = "tts-piper")]
-fn speech_provider() -> face::SpeechProvider {
-    std::sync::Arc::new(vizij::modules::tts_piper::host_module)
 }
 
 /// The view over the device's events: the in-memory asset source registered
