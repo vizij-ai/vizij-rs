@@ -42,7 +42,7 @@ stays with the face.
 > **The ROS side lives in
 > [`arora-bridge-ros2`](https://github.com/semio-ai/arora-sdk/tree/main/crates/arora-bridge-ros2),
 > not this repo.** Its `ExposureProfile::ros4hri()` preset subscribes the typed
-> face topics — PAL's `/robot_face/{expression,look_at}` — and routes their
+> face topics `/skill/set_expression` and `/robot_face/look_at` and routes their
 > fields onto these keys,
 > publishes the [face image](#driving-a-key-from-ros-2) on
 > `/robot_face/image_raw[/compressed]` and [what the face is
@@ -58,6 +58,100 @@ stays with the face.
 > Without a bridge, drive the keys directly (any behavior or test can write
 > them) — the mapping behaves identically regardless of who writes them.
 
+## Choosing a client
+
+Check `vizij --help` for `--ros2`. The desktop release workflow enables
+`studio` without a ROS backend. Build from source with one backend at a time.
+For DDS, run the following with a face that maps the expression tier.
+
+```bash
+cargo run --locked -p vizij --features ros2-dds -- --glb face.glb --frame-rate 10 --ros2 quori
+```
+
+For Zenoh, use `ros2-zenoh` with the router setup below. The ROS4HRI preset is
+active unless you pass `--no-ros4hri`. The typed topics below are absolute
+names shared across the ROS domain. The namespace scopes the per-key topics.
+Use a separate test graph with a single face before trying these commands.
+
+| Native source | Locked arora-bridge-ros2 | Expression topic | ROS 2 message |
+|---|---|---|---|
+| vizij-v0.1.0 | 8.0.0 | `/robot_face/expression` | `hri_msgs/msg/Expression` |
+| vizij-v0.2.0 | 10.2.0 | `/skill/set_expression` | `interaction_skills/msg/SetExpression` |
+| vizij-v1.0.0 | 11.1.0 | `/skill/set_expression` | `interaction_skills/msg/SetExpression` |
+| This source snapshot | 11.3.0 | `/skill/set_expression` | `interaction_skills/msg/SetExpression` |
+
+These are source lockfiles for ROS-enabled builds. Check the actual
+subscriber and message type with `ros2 topic info -v`. Bridge 9 changed both
+the name and message structure. A name remap alone leaves incompatible
+types. Keep an existing client with its working host until its replacement
+has passed the same expression and release checks. On a separate test
+graph with the previous bridge 8 host, a comparable request and release use
+
+```bash
+ros2 topic info -v /robot_face/expression
+ros2 topic pub --once /robot_face/expression hri_msgs/msg/Expression \
+  "{expression: 'happy', valence: 0.0, arousal: 0.5}"
+# Observe the expression before releasing it.
+ros2 topic pub --once /robot_face/expression hri_msgs/msg/Expression \
+  "{expression: '', valence: 0.0, arousal: 0.0}"
+```
+
+**Check intensity separately from the topic.** The native 0.1.0 source
+uses `vizij-arora-host` 4.0.0, which shows a named expression at full
+strength. [Host 5.2.0](../crates/interop/vizij-arora-host/CHANGELOG.md)
+uses arousal clamped to [0, 1]. A name with arousal left at zero can now
+produce no visible expression. Both behaviors existed with bridge 8.
+Compare the previous face with a full, half and zero request before choosing
+a conversion. The native 0.2.0 and 1.0.0 sources already use arousal.
+
+For a publisher using the earlier message, wrap the complete
+`hri_msgs/msg/Expression` as the `expression` member of the new message.
+In Python, with both interface packages available, the conversion is
+
+```python
+from copy import deepcopy
+from interaction_skills.msg import SetExpression
+
+def wrap_expression(previous, *, legacy_full_strength):
+    command = SetExpression()
+    command.meta.caller = "vizij_expression_client"
+    command.meta.priority = 128
+    command.expression = deepcopy(previous)
+    if legacy_full_strength and previous.expression:
+        command.expression.arousal = 1.0
+    return command
+```
+
+Use `legacy_full_strength=True` only for a producer that expects every
+named expression at full strength. Set it to `False` for a producer that
+already uses arousal. Both settings preserve unnamed affect blends and the
+empty-name, zero-valence, zero-arousal release. Keep the previous host if
+the producer's intent is unknown.
+
+Publish the result once on the new topic using its new type. Avoid sending
+both versions to the same device. The current Vizij route reads only the
+three nested expression fields. It uses arousal for named intensity.
+Confidence and priority do not scale it.
+
+With the current interfaces installed, try a half-strength smile, wait for
+the face to settle, then clear the name and both affect values. Check the
+face image and the mapped pose at each step. If the keys change but the
+face does not, check the rig's expression mapping.
+
+```bash
+ros2 topic info -v /skill/set_expression
+ros2 topic pub --once /skill/set_expression interaction_skills/msg/SetExpression \
+  "{expression: {expression: 'happy', valence: 0.0, arousal: 0.5}}"
+# Observe the expression before releasing it.
+ros2 topic pub --once /skill/set_expression interaction_skills/msg/SetExpression \
+  "{expression: {expression: '', valence: 0.0, arousal: 0.0}}"
+```
+
+Bridge 10 removed `/expressive_face/look_at`. Check gaze publishers against
+`/robot_face/look_at` (`geometry_msgs/msg/PointStamped`) or use the
+`/skill/look_at` action for tracking, cancellation and reset. Use typed
+`/tts/viseme` or `/tts/visemes` messages for lip timing.
+
 ## The `standard/ros4hri/*` key contract
 
 The `ros4hri` profile — what a bridge (or a test) writes. Device-scoped: one
@@ -68,12 +162,14 @@ serves it); this table summarizes it.
 
 | Key | Type | ROS4HRI source | Meaning |
 |---|---|---|---|
-| `standard/ros4hri/expression/name` | string | `hri_msgs/Expression.expression` | one-hots the named expression weight |
-| `standard/ros4hri/expression/valence` | f32 `[-1,1]` | `hri_msgs/Expression.valence` | blends named weights by circumplex proximity when no name is set |
-| `standard/ros4hri/expression/arousal` | f32 `[-1,1]` | `hri_msgs/Expression.arousal` | as above |
+| `standard/ros4hri/expression/name` | string | `SetExpression.expression.expression` | selects the named expression |
+| `standard/ros4hri/expression/valence` | f32 `[-1,1]` | `SetExpression.expression.valence` | blends named weights by circumplex proximity when no name is set |
+| `standard/ros4hri/expression/arousal` | f32 `[-1,1]` | `SetExpression.expression.arousal` | named intensity clamped to [0, 1], otherwise affect |
 | `standard/ros4hri/gaze/target` | vec3 (m) | a look-at point (face frame: x forward, y left, z up) | per-eye gaze with vergence |
 | `standard/ros4hri/gaze/frame` | string | the look-at point's frame id | consumed by the `look_at` skill, not the mapping |
 | `standard/ros4hri/viseme` | u8 `[0,14]` | `hri_msgs/Viseme.value`, from `/tts/viseme` or `/tts/visemes` | the lip shape at the audio playhead — each new code plays through `play_viseme` (see Lips below) |
+| `standard/ros4hri/viseme/time` | f32 | `hri_msgs/Viseme.time` | seconds into speech, distinguishes repeated shapes |
+| `standard/ros4hri/viseme/duration` | f32 | `hri_msgs/Viseme.duration` | hold in seconds |
 | `standard/ros4hri/caption/text` | string | `hri_actions_msgs/ClosedCaption.text`, from `/closed_captions` | the caption to show — relayed to the face's caption (see Captions below) |
 | `standard/ros4hri/caption/speaker` | string | `hri_actions_msgs/ClosedCaption.speaker_id` | who says it, `__system__` for the robot itself |
 | `standard/ros4hri/speech/text` | string | *published* as `/robot_face/speech` (`std_msgs/String`) | the utterance being spoken, empty at rest — relayed from the face's speech state (see Speech below) |
@@ -81,7 +177,8 @@ serves it); this table summarizes it.
 
 ## Per-channel behaviour
 
-- **Expression** — a non-empty `expression/name` one-hots the named weight.
+- **Expression** — a non-empty `expression/name` selects the named weight at
+  the commanded arousal clamped to [0, 1].
   Otherwise `valence`/`arousal` blend the named weights by proximity to each
   expression's circumplex anchor. Weights are smoothed and written to
   `standard/vizij/expression/<name>` for ROS4HRI's 25 names; the standard's
@@ -289,18 +386,17 @@ manual test in [`crates/vizij/tests/ros4hri/`](../crates/vizij/tests/ros4hri/REA
 
 ## Driving a key from ROS 2
 
-With the bridge attached (`vizij --ros2 <namespace>`), every `standard/ros4hri/*`
-key the mapping reads and nothing in the composition writes is a **free
-input**, subscribed at `/<namespace>/keys/<path>` as the `std_msgs` type the
-`ros4hri` profile declares for it (`Float32` for valence and arousal, as
-`hri_msgs/Expression` types them); a free input outside the profile takes the
-type its default declares: `Float32` for a number, the graph's number type. The
+With the bridge attached (`vizij --ros2 <namespace>`), an input the
+composition reads and no graph writes is a **free input**. Scalar controls
+such as valence and arousal are available at `/<namespace>/keys/<path>`
+as `std_msgs/msg/Float32`. Check the published interface for each type.
+A typed endpoint can be the only route for a non-scalar input. The
 keys are **device-global**:
 the mapping prefixes only the face's paths (`rig/<faceId>/standard/vizij/…`),
 never the ROS4HRI keys it reads, so the topic carries no face id. The store keeps the last
 value, so one message holds a shape until the next one.
 
-Make the face happy through the expression's valence and hold it, then
+With the name cleared and arousal at zero, set positive valence, then
 release it (the device runs as `vizij --ros2 quori`; `--once` waits for the
 device's subscription to match, then sends one message):
 
@@ -313,14 +409,13 @@ ros2 topic pub --once /quori/keys/standard/ros4hri/expression/valence \
 
 What happens on the device: with no expression name set, the mapping blends
 the named expressions by the commanded affect's proximity to each one's
-circumplex anchor — at valence 0.8 and arousal 0 that is `happy` alone, and at
-rest `neutral`. Its exponential smoother (half-life 0.14 s — a ≈200 ms time
+circumplex anchor. Check the resulting blend and the return to
+neutral at rest. Its exponential smoother (half-life 0.14 s — a ≈200 ms time
 constant) carries the weight to
 `rig/<faceId>/standard/vizij/expression/happy`, and the face's own graphs map
 that onto its rig. A face without the expression tier moves nothing —
-`vizij-bundle validate` reports which tiers a face covers. The same goes for the typed topics: publishing
-`hri_msgs/Expression` on `/robot_face/expression` lands on
-`standard/ros4hri/expression/*`.
+`vizij-bundle validate` reports which tiers a face covers. For a typed command, use
+[`/skill/set_expression`](#choosing-a-client) to set all three expression keys together.
 
 The lips can be driven this way — each of the fifteen viseme weights is a
 free input at `/<namespace>/keys/rig/<faceId>/standard/vizij/viseme/<shape>`
@@ -432,9 +527,9 @@ export RMW_IMPLEMENTATION=rmw_zenoh_cpp
 
 # the device: point it at the router explicitly — the bridge's Zenoh session
 # does not scout for one on its own, unlike a full rmw_zenoh node
-cargo build -p vizij --features ros2-zenoh --bins
+cargo build --locked -p vizij --features ros2-zenoh --bins
 ZENOH_CONFIG_OVERRIDE='mode="client";connect/endpoints=["tcp/127.0.0.1:7447"]' \
-  vizij --glb face.glb --headless --ros2 quori --frame-rate 2
+  ./target/debug/vizij --glb face.glb --headless --ros2 quori --frame-rate 2
 ```
 
 Verify from a fourth shell (`RMW_IMPLEMENTATION=rmw_zenoh_cpp`, nothing else):

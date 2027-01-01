@@ -35,26 +35,30 @@ A window opens with the face — alive, not a picture. By default the app:
 
 ### On a ROS 2 robot
 
-Build with the `ros2` feature and attach the bridge:
+Check `vizij --help` for `--ros2`. The desktop release build enables
+`studio`, which does not include ROS 2. For DDS, build from source with
+`ros2` (alias for `ros2-dds`). For Zenoh, see the
+[ROS 2 build and interface guide](docs/ros4hri.md#choosing-a-client).
 
 ```bash
-cargo run -p vizij --features ros2 -- --glb path/to/face.glb --ros2
+cargo run --locked -p vizij --features ros2 -- --glb path/to/face.glb --frame-rate 15 --ros2
 ```
 
-The device joins the ROS graph as a drop-in ROS4HRI face renderer:
+With the ROS4HRI profile enabled, the device exposes these interfaces.
 
-- **typed topic endpoints** — `/robot_face/{expression,look_at,tts}` land on
-  the face's `standard/ros4hri/*` keys;
+- **typed input topics** — `/skill/set_expression`, `/robot_face/look_at`,
+  `/tts/viseme` and `/tts/visemes` feed the `standard/ros4hri/*` keys.
+  To request speech, use the `/skill/say` action.
 - **the `/skill/look_at` action** (`interaction_skills/LookAt`) — goal-driven
   gaze with tracking, glances, reset, priorities, and standard error codes;
 - **the face image** on `/robot_face/image_raw/compressed` (a
-  `sensor_msgs/CompressedImage`, PNG at 15 Hz; `--frame-format raw` for a
+  `sensor_msgs/CompressedImage`, PNG at 15 Hz in this example, off by default, `--frame-format raw` for a
   `sensor_msgs/Image` on `/robot_face/image_raw`) — `rqt_image_view` shows the
   face;
 - **data topics** under `/<namespace>/keys/<path>` — every other store key
   published, and the face's free inputs (what no graph writes) subscribed as
-  `std_msgs` (`Float64` for numeric controls; `ros2 topic info -v` shows each
-  type).
+  `std_msgs` where representable. Check each type with `ros2 topic info -v`.
+  Valence and arousal use `Float32`.
 
 [ROS4HRI support](docs/ros4hri.md) documents the full contract;
 [the app README](crates/vizij/README.md) documents every flag.
