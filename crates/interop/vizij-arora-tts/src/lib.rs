@@ -147,7 +147,20 @@ pub type Synth = std::rc::Rc<
 
 /// The module with a scripted synthesizer (`Some`, tests) or the default.
 pub fn host_module_with_synth(config: Config, synth: Option<Synth>) -> HostModule {
+    module(config, synth, None)
+}
+
+use vizij_arora_behavior::speech::PlaybackScope;
+
+/// Use a scope unique to the device that owns this module.
+pub fn host_module_with_scope(config: Config, scope: PlaybackScope) -> HostModule {
+    module(config, None, Some(scope))
+}
+
+fn module(config: Config, synth: Option<Synth>, _scope: Option<PlaybackScope>) -> HostModule {
     let provider = Provider {
+        scope: _scope,
+        samples: Default::default(),
         config,
         synth,
         runs: HashMap::new(),
@@ -160,6 +173,8 @@ pub fn host_module_with_synth(config: Config, synth: Option<Synth>) -> HostModul
 /// because the ABI hands `say` no per-run id (distinct `(text, voice)`
 /// never collide; the same one twice shares a run).
 struct Provider {
+    scope: Option<PlaybackScope>,
+    samples: (u64, HashMap<u64, Observed>),
     config: Config,
     synth: Option<Synth>,
     runs: HashMap<u64, platform::Run>,
@@ -171,6 +186,7 @@ struct Provider {
 }
 
 /// What one tick observes of a run.
+#[derive(Clone)]
 pub enum Observed {
     /// The shape at the playhead, and whether the audio is playing yet.
     Running {
@@ -191,39 +207,85 @@ impl Say for Provider {
         viseme: &mut String,
         speech: &mut String,
     ) -> Status {
-        self.ticks.beat();
-        // A run nobody ticks any more was halted; its producer has stopped or
-        // is stopping on its own, and its slot goes.
-        self.runs.retain(|_, run| !is_halted(platform::pulse(run)));
-
         let voice = voice.unwrap_or_else(|| DEFAULT_VOICE.to_string());
         let key = utterance_key(&text, &voice);
-        let synth = self.synth.clone();
-        let config = &self.config;
-        let ticks = &self.ticks;
-        let utterance = text.clone();
-        // First tick: spawn synthesis + playback off the tick. Later ticks
-        // find the run, refresh its pulse and fall through to the poll.
-        let run = self.runs.entry(key).or_insert_with(|| {
-            platform::spawn(config, synth, text, voice, ticks.sharing_interval())
-        });
-        platform::pulse(run).beat();
-        match platform::poll(run) {
+        // One provider slot per utterance. Once a caller consumes its final
+        // sample, another caller in this same tick must not restart it.
+        let observed = if let Some(tick) = self.scope.as_ref().and_then(PlaybackScope::shared_tick)
+        {
+            if self.samples.0 != tick {
+                self.samples.0 = tick;
+                self.samples.1.clear();
+            }
+            if let Some(sample) = self.samples.1.get(&key) {
+                sample.clone()
+            } else {
+                let sample = self.sample(key, &text, voice);
+                self.samples.1.insert(key, sample.clone());
+                sample
+            }
+        } else {
+            self.sample(key, &text, voice)
+        };
+        match observed {
             Observed::Running {
                 viseme: current,
                 playing,
             } => {
                 *viseme = current.to_string();
-                *speech = if playing { utterance } else { String::new() };
+                *speech = if playing { text } else { String::new() };
                 Status::Running
             }
             Observed::Ended(status) => {
-                self.runs.remove(&key);
                 *viseme = SILENCE_VISEME.to_string();
                 speech.clear();
                 status
             }
         }
+    }
+}
+
+impl Provider {
+    fn sample(&mut self, key: u64, text: &str, voice: String) -> Observed {
+        self.ticks.beat();
+        // A run nobody ticks any more was halted; its producer has stopped or
+        // is stopping on its own, and its slot goes.
+        self.runs.retain(|_, run| {
+            #[cfg(target_arch = "wasm32")]
+            if run.cancelled() {
+                return false;
+            }
+            !is_halted(platform::pulse(run))
+        });
+
+        let synth = self.synth.clone();
+        let config = &self.config;
+        let ticks = &self.ticks;
+        // First tick: spawn synthesis + playback off the tick. Later ticks
+        // find the run, refresh its pulse and fall through to the poll.
+        let run = self.runs.entry(key).or_insert_with(|| {
+            platform::spawn(
+                config,
+                synth,
+                text.to_owned(),
+                voice,
+                ticks.sharing_interval(),
+            )
+        });
+        if let Some(scope) = &self.scope {
+            #[cfg(target_arch = "wasm32")]
+            run.observe(scope.claim(key));
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                *platform::pulse(run).owner.lock().unwrap() = scope.claim(key);
+            }
+        }
+        platform::pulse(run).beat();
+        let sample = platform::poll(run);
+        if matches!(sample, Observed::Ended(_)) {
+            self.runs.remove(&key);
+        }
+        sample
     }
 }
 
@@ -233,6 +295,10 @@ impl Say for Provider {
 /// ticker.
 #[derive(Clone)]
 pub struct Pulse {
+    /// Scope ownership makes Stop visible before the idle timeout and
+    /// prevents rapid replay from reviving an abandoned native playhead.
+    #[cfg(not(target_arch = "wasm32"))]
+    owner: Arc<Mutex<Option<std::sync::Weak<vizij_arora_behavior::speech::PlaybackOwner>>>>,
     last: Arc<Mutex<f64>>,
     /// The tick interval in milliseconds: the widest recent gap, forgetting
     /// a one-off hiccup over the ticks that follow. Shared between the
@@ -251,6 +317,8 @@ impl Pulse {
     /// A pulse beating now, no interval seen yet.
     pub fn new() -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            owner: Default::default(),
             last: Arc::new(Mutex::new(now_ms())),
             interval: Arc::new(Mutex::new(0.0)),
         }
@@ -260,6 +328,8 @@ impl Pulse {
     /// from here on: the pulse of a run under the same ticker.
     pub fn sharing_interval(&self) -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            owner: Default::default(),
             last: Arc::new(Mutex::new(now_ms())),
             interval: self.interval.clone(),
         }
@@ -310,8 +380,18 @@ impl Pulse {
     }
 }
 
-/// Whether a pulse has gone quiet for longer than its halt bound.
+/// Whether a pulse lost its owner or was quiet for longer than its halt bound.
 pub fn is_halted(pulse: &Pulse) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if pulse
+        .owner
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|owner| owner.strong_count() == 0)
+    {
+        return true;
+    }
     pulse.since() > pulse.halt_bound()
 }
 
@@ -642,6 +722,11 @@ pub mod platform {
                     return Status::Failure;
                 }
             };
+            // A run can retire while the audio device opens or the decoder initializes.
+            // Recheck immediately before committing any samples to the hardware.
+            if is_halted(&pulse) {
+                return Status::Failure;
+            }
             player.append(source);
             let cues = cues(&marks);
             playing.store(true, Ordering::Relaxed);
@@ -673,6 +758,8 @@ pub mod platform {
         use std::rc::Rc;
         use wasm_bindgen::{JsCast, JsValue};
 
+        use vizij_arora_behavior::speech::PlaybackOwner;
+
         enum Phase {
             Fetching,
             Playing {
@@ -688,6 +775,66 @@ pub mod platform {
         pub struct Run {
             phase: Rc<RefCell<Phase>>,
             pulse: Pulse,
+            owner: Rc<RefCell<Option<std::sync::Weak<PlaybackOwner>>>>,
+            observed: bool,
+        }
+
+        impl Run {
+            pub fn cancelled(&self) -> bool {
+                self.owner
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|owner| owner.upgrade().is_none())
+            }
+
+            // A provider slot can be shared by several built-in tasks.
+            // An unknown writer opts the slot out of automatic cancellation.
+            pub fn observe(&mut self, caller: Option<std::sync::Weak<PlaybackOwner>>) {
+                let mut owner = self.owner.borrow_mut();
+                if !self.observed {
+                    if let Some(token) = caller.clone() {
+                        let owner = Rc::downgrade(&self.owner);
+                        let phase = Rc::downgrade(&self.phase);
+                        wasm_bindgen_futures::spawn_local(async move {
+                            PlaybackOwner::retired(token).await;
+                            // A custom writer can take over the slot. Dropping
+                            // the provider already releases its source.
+                            if owner.upgrade().is_some_and(|o| o.borrow().is_some()) {
+                                if let Some(phase) = phase.upgrade() {
+                                    stop(&phase);
+                                }
+                            }
+                        });
+                    }
+                    *owner = caller;
+                    self.observed = true;
+                } else if !matches!((&*owner, caller), (Some(a), Some(b)) if a.ptr_eq(&b)) {
+                    *owner = None;
+                }
+            }
+        }
+
+        // Take the source once. A retired task may be followed by a new
+        // invocation, device disposal, or no further provider calls at all.
+        fn stop(phase: &RefCell<Phase>) {
+            let Ok(mut current) = phase.try_borrow_mut() else {
+                return;
+            };
+            let previous = std::mem::replace(&mut *current, Phase::Ended(Status::Failure));
+            drop(current);
+            if let Phase::Playing { playhead, .. } = previous {
+                if let Ok(value) = js_sys::Reflect::get(&playhead, &"vizijStopPlayback".into()) {
+                    if let Some(stop) = value.dyn_ref::<js_sys::Function>() {
+                        let _ = stop.call0(&playhead);
+                    }
+                }
+            }
+        }
+
+        impl Drop for Run {
+            fn drop(&mut self) {
+                stop(&self.phase);
+            }
         }
 
         pub fn pulse(run: &Run) -> &Pulse {
@@ -702,6 +849,8 @@ pub mod platform {
             pulse: Pulse,
         ) -> Run {
             let phase = Rc::new(RefCell::new(Phase::Fetching));
+            let owner: Rc<RefCell<Option<std::sync::Weak<PlaybackOwner>>>> = Rc::default();
+            let source = Rc::downgrade(&owner);
             let shared = phase.clone();
             let play = config.play.clone();
             let base = config.api_base.clone();
@@ -718,6 +867,18 @@ pub mod platform {
                         return;
                     }
                 };
+                // The device, provider slot or task may have gone away
+                // while the request was outstanding. Never start stale audio.
+                let Some(active) = source.upgrade() else {
+                    return;
+                };
+                if active
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|token| token.upgrade().is_none())
+                {
+                    return;
+                }
                 let bytes = js_sys::Uint8Array::from(audio.as_slice());
                 let marks_js = match serde_wasm_bindgen::to_value(&marks) {
                     Ok(v) => v,
@@ -744,7 +905,12 @@ pub mod platform {
                     }
                 };
             });
-            Run { phase, pulse }
+            Run {
+                phase,
+                pulse,
+                owner,
+                observed: false,
+            }
         }
 
         pub fn poll(run: &mut Run) -> Observed {
@@ -853,6 +1019,8 @@ mod tests {
     /// an explicit time, so the arithmetic is tested and not the scheduler.
     fn pulse_at(last: f64) -> Pulse {
         Pulse {
+            #[cfg(not(target_arch = "wasm32"))]
+            owner: Default::default(),
             last: Arc::new(Mutex::new(last)),
             interval: Arc::new(Mutex::new(0.0)),
         }

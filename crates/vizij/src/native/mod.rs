@@ -23,8 +23,8 @@ use vizij_arora_hal::RigHal;
 use vizij_arora_store::BlackboardStore;
 
 use crate::face::{
-    builder_for, declare_keys, description, load_animations, load_face, rig_ranges, spawn_program,
-    stage_neutral_pose, FaceConfig, LoadedFace, ProgramSelect,
+    builder_with_playback, declare_keys, description, load_animations, load_face, rig_ranges,
+    spawn_program, stage_neutral_pose, FaceConfig, LoadedFace, ProgramSelect,
 };
 use crate::view::meta::FaceMeta;
 use crate::view::ViewEvent;
@@ -271,6 +271,19 @@ async fn attach_bridges(
 /// handles cross the thread boundary. The face is loaded here first so
 /// composition errors surface to the caller, not in a log.
 pub fn start(glb: &[u8], config: FaceConfig, bridges: BridgeConfig, mode: Mode) -> Result<Runtime> {
+    start_with_tts(glb, config, bridges, mode, None)
+}
+
+/// Like [`start`], with a built-in speech provider when no custom
+/// [`FaceConfig::speech`] is set. Each generation pairs its own provider
+/// and graph so a canceled run cannot revive on the next utterance.
+pub fn start_with_tts(
+    glb: &[u8],
+    config: FaceConfig,
+    bridges: BridgeConfig,
+    mode: Mode,
+    tts: Option<vizij_arora_tts::Config>,
+) -> Result<Runtime> {
     let LoadedFace {
         meta,
         spec,
@@ -304,7 +317,7 @@ pub fn start(glb: &[u8], config: FaceConfig, bridges: BridgeConfig, mode: Mode) 
             let operator = match mode {
                 Mode::Operator => None,
                 Mode::OperatedBy(operator) => Some(operator),
-                Mode::Quiet => return run_quiet(&spec, &meta, &config, rig, store),
+                Mode::Quiet => return run_quiet(&spec, &meta, &config, rig, store, tts.as_ref()),
             };
             let face = Generation {
                 spec,
@@ -321,6 +334,7 @@ pub fn start(glb: &[u8], config: FaceConfig, bridges: BridgeConfig, mode: Mode) 
                 events_tx,
                 commands_rx,
                 studio,
+                tts,
             )
         })?
     };
@@ -354,6 +368,40 @@ fn face_rig(glb: &[u8], meta: &FaceMeta, frame_rate: Option<f64>) -> RigHal {
     rig
 }
 
+fn device_builder(
+    spec: &str,
+    meta: &FaceMeta,
+    config: &FaceConfig,
+    rig: RigHal,
+    store: BlackboardStore,
+    tts: Option<&vizij_arora_tts::Config>,
+) -> Option<arora::AroraBuilder> {
+    let (provider, scope) = match (&config.speech, tts) {
+        (Some(build), _) => (Some(build()), None),
+        (None, Some(config)) => {
+            let scope = vizij_arora_behavior::speech::PlaybackScope::default();
+            let provider = vizij_arora_tts::host_module_with_scope(
+                vizij_arora_tts::Config {
+                    api_base: config.api_base.clone(),
+                },
+                scope.clone(),
+            );
+            (Some(provider), Some(scope))
+        }
+        (None, None) => (None, None),
+    };
+    builder_with_playback(
+        spec,
+        rig,
+        store,
+        &meta.bundle.skills,
+        provider,
+        Vec::new(),
+        scope,
+    )
+    .map(|(builder, _)| builder)
+}
+
 /// The quiet mode's device: built once and stepped, with no bridge and no
 /// front end ([`Mode::Quiet`]).
 fn run_quiet(
@@ -362,12 +410,12 @@ fn run_quiet(
     config: &FaceConfig,
     rig: RigHal,
     store: BlackboardStore,
+    tts: Option<&vizij_arora_tts::Config>,
 ) {
     if config.stage_neutral {
         stage_neutral_pose(&store, meta);
     }
-    let speech = config.speech.as_ref().map(|build| build());
-    let Some(builder) = builder_for(spec, rig, store, &meta.bundle.skills, speech) else {
+    let Some(builder) = device_builder(spec, meta, config, rig, store, tts) else {
         return;
     };
     match builder.build() {
@@ -417,6 +465,7 @@ fn supervise(
     events: Sender<ViewEvent>,
     mut commands: UnboundedReceiver<Command>,
     studio: Arc<Mutex<StudioSide>>,
+    tts: Option<vizij_arora_tts::Config>,
 ) {
     let tokio_rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -476,13 +525,13 @@ fn supervise(
         // Studio bridge reports, as arora's own run passes its HAL's.
         let description = tokio_rt.block_on(arora_hal::Hal::describe(&rig));
         let held = rig.clone();
-        let speech = config.speech.as_ref().map(|build| build());
-        let Some(builder) = builder_for(
+        let Some(builder) = device_builder(
             &face.spec,
+            &face.meta,
+            &config,
             rig,
             store.clone(),
-            &face.meta.bundle.skills,
-            speech,
+            tts.as_ref(),
         ) else {
             return;
         };

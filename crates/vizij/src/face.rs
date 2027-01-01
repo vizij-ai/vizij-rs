@@ -540,6 +540,19 @@ pub fn builder_with_guests(
     speech: Option<arora::HostModule>,
     guests: Vec<GuestModule>,
 ) -> Option<(arora::AroraBuilder, KeyHolds)> {
+    builder_with_playback(spec, rig, store, embedded_skills, speech, guests, None)
+}
+
+pub(crate) fn builder_with_playback(
+    spec: &str,
+    rig: RigHal,
+    store: BlackboardStore,
+    embedded_skills: &[(String, serde_json::Value)],
+    speech: Option<arora::HostModule>,
+    guests: Vec<GuestModule>,
+    playback: Option<speech::PlaybackScope>,
+) -> Option<(arora::AroraBuilder, KeyHolds)> {
+    let speech_store = store.clone();
     let rig_prefix = rig_prefix_of(spec);
     // Studio's targets land in both of their forms (`studio::TargetForms`).
     #[cfg(feature = "studio")]
@@ -597,6 +610,10 @@ pub fn builder_with_guests(
         speech::say::ids::say::FUNCTION,
         speech::say_fragment_from(embedded_skills, &rig_prefix),
     );
+    if let Some(scope) = playback {
+        graph.set_playback_scope(scope);
+    }
+    graph.set_speech_release(move |anchor, change| speech_store.replace_same_write(anchor, change));
     let holds = graph.key_holds();
     let builder = arora::Arora::builder()
         .with_hal(Box::new(rig))

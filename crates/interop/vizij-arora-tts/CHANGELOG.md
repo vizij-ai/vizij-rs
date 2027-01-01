@@ -4,6 +4,20 @@ All notable changes to `vizij-arora-tts`. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [8.1.0] - 2026-12-31
+
+### Added
+
+- `host_module_with_scope` lets a host tie playback to a face generation.
+  Existing callers can keep using `host_module`.
+
+### Fixed
+
+- Native playback checks cancellation again before queuing audio.
+
+- Scoped playback checks ownership while waiting for speech so a cancelled
+  request can retire without disturbing another caller.
+
 ## [8.0.1] - 2026-10-30
 
 ### Changed
